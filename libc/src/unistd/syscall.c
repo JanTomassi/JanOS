@@ -69,6 +69,12 @@ int32_t janos_process_wait(uint32_t pid, int32_t *status, uint32_t options)
 		(uint32_t)(uintptr_t)status, options);
 }
 
+int32_t janos_resource_snapshot(struct janos_resource_snapshot *snapshot)
+{
+	return syscall3(JANOS_SYS_RESOURCE_SNAPSHOT, JANOS_RESOURCE_QUERY_SNAPSHOT,
+		(uint32_t)(uintptr_t)snapshot, sizeof(*snapshot));
+}
+
 int32_t janos_ipc_endpoint_create(uint32_t flags)
 {
 	return syscall3(JANOS_SYS_IPC_ENDPOINT_CREATE, flags, 0, 0);

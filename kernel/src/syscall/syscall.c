@@ -16,6 +16,32 @@ struct syscall_slot {
 };
 
 static struct syscall_slot slots[JANOS_SYS_MAX];
+static volatile uint32_t syscall_stats_guard;
+static struct syscall_stats syscall_stats;
+
+__attribute__((weak)) void process_account_current_syscall(uint32_t number)
+{
+	(void)number;
+}
+
+static uint64_t syscall_timestamp(void)
+{
+	uint32_t low;
+	uint32_t high;
+	__asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
+	return ((uint64_t)high << 32) | low;
+}
+
+static void syscall_stats_lock(void)
+{
+	while (__sync_lock_test_and_set(&syscall_stats_guard, 1) != 0)
+		__asm__ volatile("pause" ::: "memory");
+}
+
+static void syscall_stats_unlock(void)
+{
+	__sync_lock_release(&syscall_stats_guard);
+}
 
 bool copy_from_user(void *destination, const void *source, size_t length)
 {
@@ -132,6 +158,8 @@ static int32_t syscall_cpu_get(syscall_frame *frame, void *context)
 
 void syscall_init(void)
 {
+	syscall_stats_guard = 0;
+	syscall_stats = (struct syscall_stats){ 0 };
 	for (size_t i = 0; i < JANOS_SYS_MAX; ++i)
 		slots[i] = (struct syscall_slot){ 0 };
 }
@@ -148,13 +176,32 @@ int32_t syscall_dispatch(syscall_frame *frame)
 {
 	if (frame == nullptr)
 		return -SYSCALL_ENOSYS;
+	uint32_t number = frame->eax;
+	process_account_current_syscall(number);
+	uint64_t start = syscall_timestamp();
 	int32_t result = -SYSCALL_ENOSYS;
-	if (frame->eax < JANOS_SYS_MAX && slots[frame->eax].handler != nullptr)
-		result = slots[frame->eax].handler(frame, slots[frame->eax].context);
+	if (number < JANOS_SYS_MAX && slots[number].handler != nullptr)
+		result = slots[number].handler(frame, slots[number].context);
+	uint64_t elapsed = syscall_timestamp() - start;
+	if (number < JANOS_SYS_MAX) {
+		syscall_stats_lock();
+		++syscall_stats.calls[number];
+		syscall_stats.cycles[number] += elapsed;
+		syscall_stats_unlock();
+	}
 	/* A blocked IPC syscall has already saved its user continuation. */
 	if (result != -SYSCALL_EIPC_BLOCKED)
 		frame->eax = (uint32_t)result;
 	return result;
+}
+
+void syscall_get_stats(struct syscall_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	syscall_stats_lock();
+	*stats = syscall_stats;
+	syscall_stats_unlock();
 }
 
 bool syscall_register_console_handlers(void)

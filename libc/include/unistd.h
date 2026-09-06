@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <janos/resource.h>
 #include <janos/syscall.h>
 
 #ifdef __cplusplus
@@ -54,6 +55,9 @@ _Noreturn void _Exit(int status);
  * -JANOS_EAGAIN while the child has not exited.
  */
 int32_t janos_process_wait(uint32_t pid, int32_t *status, uint32_t options);
+
+/** Fill a versioned read-only snapshot of system resource usage. */
+int32_t janos_resource_snapshot(struct janos_resource_snapshot *snapshot);
 
 /* IPC wrappers are documented in detail by <janos/ipc.h>. */
 int32_t janos_ipc_endpoint_create(uint32_t flags);

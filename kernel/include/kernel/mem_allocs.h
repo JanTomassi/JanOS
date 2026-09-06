@@ -52,6 +52,17 @@ typedef struct mem_malloc_tag mem_malloc_tag_t;
 typedef struct mem_phy_mem_link mem_phy_mem_link_t;
 typedef struct mem_phy_mem_tag mem_phy_mem_tag_t;
 
+struct allocator_stats {
+	size_t region_count;
+	size_t reserved_bytes;
+	size_t used_bytes;
+	size_t free_bytes;
+	size_t malloc_tag_count;
+	size_t phy_mem_link_count;
+	size_t phy_mem_tag_count;
+	size_t metadata_bytes;
+};
+
 fatptr_t mem_get_fatptr_phy_mem(const mem_phy_mem_tag_t *);
 size_t mem_get_refcnt_phy_mem(const mem_phy_mem_tag_t *);
 fatptr_t mem_set_fatptr_phy_mem(mem_phy_mem_tag_t *, fatptr_t val);
@@ -103,6 +114,7 @@ void mem_give_tag(mem_malloc_tag_t *);
 mem_malloc_tag_t *mem_get_tag();
 
 void init_mem_alloc_tag_slabs(void);
+void mem_get_allocator_stats(struct allocator_stats *stats);
 
 #ifdef DEBUG
 void mem_debug_lists(void);

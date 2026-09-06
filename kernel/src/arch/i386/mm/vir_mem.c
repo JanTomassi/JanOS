@@ -877,6 +877,27 @@ void vmm_free(const void *ptr)
 	allocator_lock_release(lock_flags);
 }
 
+void vmm_get_stats(struct vmm_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	*stats = (struct vmm_stats){ 0 };
+	uint32_t lock_flags = allocator_lock_acquire();
+	list_for_each(&vmm_used_list) {
+		const struct vmm_entry *entry = list_entry(it, struct vmm_entry, list);
+		stats->used_bytes += entry->size;
+		++stats->used_ranges;
+	}
+	list_for_each(&vmm_free_list) {
+		const struct vmm_entry *entry = list_entry(it, struct vmm_entry, list);
+		stats->free_bytes += entry->size;
+		++stats->free_ranges;
+	}
+	stats->metadata_bytes = (stats->used_ranges + stats->free_ranges) *
+		sizeof(struct vmm_entry);
+	allocator_lock_release(lock_flags);
+}
+
 void vmm_release_init(void)
 {
 	extern uint8_t __sinit;

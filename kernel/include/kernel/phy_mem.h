@@ -14,7 +14,15 @@ typedef enum phy_mem_alloc_mode {
 	PHY_MEM_ALLOC_HIGH,         // only at or above physical address 64 KiB
 } phy_mem_alloc_mode_t;
 
+struct phy_mem_stats {
+	size_t total_bytes;
+	size_t free_bytes;
+	size_t allocated_bytes;
+	size_t bitmap_bytes;
+};
+
 void phy_mem_free(fatptr_t addr_ptr);
 fatptr_t phy_mem_alloc(size_t len, phy_mem_alloc_mode_t mode);
+void phy_mem_get_stats(struct phy_mem_stats *stats);
 
 void phy_mem_init();

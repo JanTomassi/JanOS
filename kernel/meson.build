@@ -21,6 +21,7 @@ kernel_sources = files(
   'src/exec/elf_loader_fat16.c',
   'src/exec/multiboot_exec.c',
   'src/syscall/syscall.c',
+  'src/syscall/resource.c',
 	'src/ipc/ipc.c',
 	'src/fs/fat16.c',
   'src/core/framebuffer.c',

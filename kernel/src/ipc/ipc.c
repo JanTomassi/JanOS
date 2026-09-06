@@ -52,9 +52,58 @@ struct ipc_endpoint {
 
 static struct ipc_endpoint endpoints[JANOS_IPC_ENDPOINT_LIMIT];
 static spinlock_t ipc_lock;
+static spinlock_t ipc_stats_lock;
 static bool initialized;
+static uint64_t ipc_messages_sent;
+static uint64_t ipc_messages_received;
+static uint64_t ipc_replies;
+static uint64_t ipc_notifications;
+static uint64_t ipc_blocked;
+static uint64_t ipc_payload_sent_bytes;
+static uint64_t ipc_payload_received_bytes;
 
 static bool deadline_expired(uint32_t deadline);
+
+static void ipc_record_sent(const struct janos_ipc_message *message)
+{
+	if (message == nullptr)
+		return;
+	uint32_t flags = spin_lock_irqsave(&ipc_stats_lock);
+	++ipc_messages_sent;
+	ipc_payload_sent_bytes += message->header.length;
+	spin_unlock_irqrestore(&ipc_stats_lock, flags);
+}
+
+static void ipc_record_received(const struct janos_ipc_message *message)
+{
+	if (message == nullptr)
+		return;
+	uint32_t flags = spin_lock_irqsave(&ipc_stats_lock);
+	++ipc_messages_received;
+	ipc_payload_received_bytes += message->header.length;
+	spin_unlock_irqrestore(&ipc_stats_lock, flags);
+}
+
+static void ipc_record_reply(void)
+{
+	uint32_t flags = spin_lock_irqsave(&ipc_stats_lock);
+	++ipc_replies;
+	spin_unlock_irqrestore(&ipc_stats_lock, flags);
+}
+
+static void ipc_record_notification(void)
+{
+	uint32_t flags = spin_lock_irqsave(&ipc_stats_lock);
+	++ipc_notifications;
+	spin_unlock_irqrestore(&ipc_stats_lock, flags);
+}
+
+static void ipc_record_blocked(void)
+{
+	uint32_t flags = spin_lock_irqsave(&ipc_stats_lock);
+	++ipc_blocked;
+	spin_unlock_irqrestore(&ipc_stats_lock, flags);
+}
 
 static int32_t completed_wait_result(struct process *process)
 {
@@ -105,6 +154,7 @@ static void ensure_initialized(void)
 	if (initialized)
 		return;
 	spin_lock_init(&ipc_lock);
+	spin_lock_init(&ipc_stats_lock);
 	for (size_t i = 0; i < JANOS_IPC_ENDPOINT_LIMIT; ++i) {
 		wait_queue_init(&endpoints[i].receivers);
 		wait_queue_init(&endpoints[i].senders);
@@ -311,6 +361,7 @@ bool ipc_kernel_send(uint32_t handle, const struct janos_ipc_message *message)
 	++endpoint->count;
 	spin_unlock_irqrestore(&ipc_lock, flags);
 	deliver_waiting_receiver(endpoint);
+	ipc_record_sent(&queued);
 	return true;
 }
 
@@ -338,6 +389,8 @@ bool ipc_kernel_notify(uint32_t handle, uint32_t type, uint32_t value)
 	spin_unlock_irqrestore(&ipc_lock, flags);
 	/* Wake without copying into a user address from interrupt context. */
 	ipc_wake_receiver(handle);
+	ipc_record_sent(&message);
+	ipc_record_notification();
 	return true;
 }
 
@@ -377,8 +430,10 @@ static int32_t ipc_send(syscall_frame *frame, void *context)
 				reply_buffer, deadline) ||
 			    !process_ipc_wait_set_message(current, frame->ebx, &message))
 				return -IPC_EBUSY;
-			if (scheduler_block_current(&endpoint->senders, frame))
+			if (scheduler_block_current(&endpoint->senders, frame)) {
+				ipc_record_blocked();
 				return -SYSCALL_EIPC_BLOCKED;
+			}
 			if (!process_ipc_wait_active(current))
 				return completed_wait_result(current);
 		}
@@ -417,9 +472,12 @@ static int32_t ipc_send(syscall_frame *frame, void *context)
 	++endpoint->count;
 	spin_unlock_irqrestore(&ipc_lock, flags);
 	deliver_waiting_receiver(endpoint);
+	ipc_record_sent(&message);
 	if (timeout != 0) {
-		if (scheduler_block_current(&endpoint->replies, frame))
+		if (scheduler_block_current(&endpoint->replies, frame)) {
+			ipc_record_blocked();
 			return -SYSCALL_EIPC_BLOCKED;
+		}
 		if (!process_ipc_wait_active(current))
 			return completed_wait_result(current);
 		return -IPC_EAGAIN;
@@ -464,8 +522,10 @@ static int32_t ipc_receive(syscall_frame *frame, void *context)
 				return -IPC_EBUSY;
 			}
 			spin_unlock_irqrestore(&ipc_lock, flags);
-			if (scheduler_block_current(&endpoint->receivers, frame))
+			if (scheduler_block_current(&endpoint->receivers, frame)) {
+				ipc_record_blocked();
 				return -SYSCALL_EIPC_BLOCKED;
+			}
 			if (!process_ipc_wait_active(current))
 				return completed_wait_result(current);
 			return -IPC_ENOMSG;
@@ -491,6 +551,7 @@ static int32_t ipc_receive(syscall_frame *frame, void *context)
 					process_ipc_wait_complete(sender, -IPC_EAGAIN, nullptr);
 				if (completed && process_set_state(sender, PROCESS_READY))
 					scheduler_process_ready(sender);
+				ipc_record_received(&message);
 				return (int32_t)message.header.request_id;
 			}
 			uint32_t enqueue_flags = spin_lock_irqsave(&ipc_lock);
@@ -510,6 +571,7 @@ static int32_t ipc_receive(syscall_frame *frame, void *context)
 					.sender = process_pid(sender), .process = sender,
 				};
 				spin_unlock_irqrestore(&ipc_lock, enqueue_flags);
+				ipc_record_sent(&queued);
 				(void)process_wait_requeue(sender, &endpoint->senders,
 				                          &endpoint->replies);
 			} else {
@@ -521,6 +583,7 @@ static int32_t ipc_receive(syscall_frame *frame, void *context)
 	}
 	if (!copy_to_user((void *)(uintptr_t)frame->ecx, &message, sizeof(message)))
 		return -SYSCALL_EFAULT;
+	ipc_record_received(&message);
 	return (int32_t)message.header.request_id;
 }
 
@@ -554,6 +617,7 @@ static int32_t ipc_reply(syscall_frame *frame, void *context)
 				process_ipc_wait_reply_buffer(sender) != 0 ? &message : nullptr;
 			if (sender != nullptr && process_ipc_wait_complete(sender, 0, reply))
 				(void)scheduler_wake(sender);
+			ipc_record_reply();
 			return 0;
 		}
 	}
@@ -589,6 +653,8 @@ static int32_t ipc_notify(syscall_frame *frame, void *context)
 	++endpoint->count;
 	spin_unlock_irqrestore(&ipc_lock, flags);
 	deliver_waiting_receiver(endpoint);
+	ipc_record_sent(&message);
+	ipc_record_notification();
 	return (int32_t)message.header.request_id;
 }
 
@@ -798,6 +864,50 @@ void ipc_tick(void)
 				process_set_state(expired, PROCESS_READY))
 				scheduler_process_ready(expired);
 		}
+	}
+	spin_unlock_irqrestore(&ipc_lock, flags);
+}
+
+void ipc_get_stats(struct ipc_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	ensure_initialized();
+	*stats = (struct ipc_stats){ 0 };
+	uint32_t stat_flags = spin_lock_irqsave(&ipc_stats_lock);
+	stats->messages_sent = ipc_messages_sent;
+	stats->messages_received = ipc_messages_received;
+	stats->replies = ipc_replies;
+	stats->notifications = ipc_notifications;
+	stats->blocked = ipc_blocked;
+	stats->payload_sent_bytes = ipc_payload_sent_bytes;
+	stats->payload_received_bytes = ipc_payload_received_bytes;
+	spin_unlock_irqrestore(&ipc_stats_lock, stat_flags);
+
+	stats->storage_bytes = sizeof(endpoints);
+	stats->queue_storage_bytes = JANOS_IPC_ENDPOINT_LIMIT *
+		JANOS_IPC_QUEUE_SIZE * sizeof(struct janos_ipc_message);
+	stats->capability_storage_bytes = JANOS_IPC_ENDPOINT_LIMIT *
+		IPC_CAPABILITY_LIMIT * sizeof(struct ipc_capability);
+	stats->pending_storage_bytes = JANOS_IPC_ENDPOINT_LIMIT *
+		IPC_PENDING_LIMIT * sizeof(struct ipc_pending);
+	uint32_t flags = spin_lock_irqsave(&ipc_lock);
+	for (size_t i = 0; i < JANOS_IPC_ENDPOINT_LIMIT; ++i) {
+		const struct ipc_endpoint *endpoint = &endpoints[i];
+		if (!endpoint->used)
+			continue;
+		++stats->endpoint_count;
+		stats->queued_bytes += endpoint->count * sizeof(struct janos_ipc_message);
+		stats->waiter_count += wait_queue_count(&endpoint->receivers);
+		stats->waiter_count += wait_queue_count(&endpoint->senders);
+		stats->waiter_count += wait_queue_count(&endpoint->replies);
+		for (size_t c = 0; c < IPC_CAPABILITY_LIMIT; ++c)
+			if (endpoint->capabilities[c].used)
+				++stats->capability_count;
+		for (size_t p = 0; p < IPC_PENDING_LIMIT; ++p)
+			if (endpoint->pending[p].used) {
+				stats->pending_bytes += sizeof(struct ipc_pending);
+			}
 	}
 	spin_unlock_irqrestore(&ipc_lock, flags);
 }

@@ -7,6 +7,7 @@
 #include <kernel/phy_mem.h>
 #include <arch/i386/context.h>
 #include <janos/process.h>
+#include <janos/resource.h>
 #include <janos/syscall.h>
 
 struct address_space;
@@ -80,6 +81,11 @@ size_t process_child_count(const struct process *parent);
 /* Copy a stable, userspace-safe diagnostic record while holding process state. */
 int32_t process_snapshot(size_t index, struct janos_process_info *info);
 int32_t process_snapshot_pid(process_pid_t pid, struct janos_process_info *info);
+void process_account_cpu_tick(struct process *process);
+void process_account_syscall(struct process *process, uint32_t number);
+void process_account_current_syscall(uint32_t number);
+size_t process_get_resource_stats(struct janos_resource_process *out,
+                                  size_t capacity, size_t *total);
 
 /* Internal ownership hooks used by wait queues. */
 bool process_block(struct process *process, struct wait_queue *queue);

@@ -52,7 +52,9 @@ enum janos_syscall_number {
 	JANOS_SYS_PROCESS_SPAWN = 17,
 	/* ebx: child PID, ecx: status output pointer, edx: wait options. */
 	JANOS_SYS_PROCESS_WAIT = 18,
-	/* Exclusive upper bound for syscall dispatch slots; IDs 19 through 31 are reserved. */
+	/* ebx: query, ecx: resource snapshot buffer, edx: buffer size. */
+	JANOS_SYS_RESOURCE_SNAPSHOT = 19,
+	/* Exclusive upper bound for syscall dispatch slots; IDs 20 through 31 are reserved. */
 	JANOS_SYS_MAX = 32,
 };
 

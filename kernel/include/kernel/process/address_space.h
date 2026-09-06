@@ -7,6 +7,14 @@
 
 struct address_space;
 
+struct address_space_stats {
+	size_t virtual_bytes;
+	size_t owned_bytes;
+	size_t borrowed_bytes;
+	size_t mapping_count;
+	size_t metadata_bytes;
+};
+
 struct address_space *address_space_create(void);
 void address_space_destroy(struct address_space *space);
 
@@ -42,6 +50,8 @@ bool address_space_copy_to(struct address_space *space, uintptr_t address,
                             const void *source, size_t size);
 bool address_space_zero(struct address_space *space, uintptr_t address,
                         size_t size);
+void address_space_get_stats(const struct address_space *space,
+                             struct address_space_stats *stats);
 
 /* These operations record ownership and update this address space. */
 bool address_space_unmap(struct address_space *space, void *address);

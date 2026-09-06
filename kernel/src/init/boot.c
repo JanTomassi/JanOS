@@ -31,6 +31,7 @@
 #include <kernel/process/process.h>
 #include <arch/i386/context.h>
 #include <kernel/syscall.h>
+#include <kernel/resource.h>
 #include <kernel/ipc.h>
 #include <kernel/process/process_service.h>
 #include <kernel/scheduler.h>
@@ -263,8 +264,10 @@ static void init_kernel_services(void)
 		panic("Failed to register console syscalls\n");
 	if (!ipc_register_syscalls())
 		panic("Failed to register ipc syscalls\n");
-        if (!process_service_register_syscalls())
+	if (!process_service_register_syscalls())
 		panic("Failed to register process syscalls\n");
+	if (!resource_register_syscall())
+		panic("Failed to register resource syscall\n");
 	pit_init();
 }
 

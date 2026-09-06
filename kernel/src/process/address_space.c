@@ -492,6 +492,37 @@ bool address_space_unmap(struct address_space *space, void *address)
 	return false;
 }
 
+void address_space_get_stats(const struct address_space *space,
+                             struct address_space_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	*stats = (struct address_space_stats){ 0 };
+	if (space == nullptr)
+		return;
+	uint32_t irq_flags = spin_lock_irqsave(&address_space_lock);
+	stats->metadata_bytes = PAGE_SIZE;
+	list_for_each(&space->mappings) {
+		const struct address_mapping *mapping =
+			list_entry(it, const struct address_mapping, list);
+		stats->virtual_bytes += mapping->virtual_range->size;
+		++stats->mapping_count;
+		stats->metadata_bytes += sizeof(*mapping) +
+			sizeof(*mapping->virtual_range);
+		if (mapping->borrowed) {
+			stats->borrowed_bytes += mapping->virtual_range->size;
+			continue;
+		}
+		list_for_each(&mapping->physical_pages) {
+			const struct address_page *page =
+				list_entry(it, const struct address_page, list);
+			stats->owned_bytes += page->physical.len;
+			stats->metadata_bytes += sizeof(*page);
+		}
+	}
+	spin_unlock_irqrestore(&address_space_lock, irq_flags);
+}
+
 void address_space_destroy(struct address_space *space)
 {
 	if (space == nullptr)

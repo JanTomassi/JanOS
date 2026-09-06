@@ -34,6 +34,11 @@ enum syscall_error {
 
 typedef struct i386_trap_frame syscall_frame;
 
+struct syscall_stats {
+	uint64_t calls[JANOS_SYS_MAX];
+	uint64_t cycles[JANOS_SYS_MAX];
+};
+
 /* A registered handler receives the saved register frame and private context. */
 typedef int32_t (*syscall_handler_t)(syscall_frame *frame, void *context);
 
@@ -57,6 +62,7 @@ bool syscall_register_console_handlers(void);
  * blocked IPC call is the exception: its saved continuation is completed later.
  */
 int32_t syscall_dispatch(syscall_frame *frame);
+void syscall_get_stats(struct syscall_stats *stats);
 
 /* Copy bytes from a validated user address into kernel-owned storage. */
 bool copy_from_user(void *destination, const void *source, size_t length);

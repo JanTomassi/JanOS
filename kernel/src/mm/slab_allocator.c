@@ -624,6 +624,40 @@ slab_cache_t *slab_get_phy_mem_link_cache(void)
 	return tag_caches_ready ? &phy_mem_link_cache : nullptr;
 }
 
+static void slab_accumulate_stats(slab_cache_t *cache,
+                                  struct list_head *list,
+                                  struct slab_stats *stats)
+{
+	list_for_each(list) {
+		struct slab *slab = list_entry(it, struct slab, list);
+		stats->slab_count++;
+		stats->capacity_objects += slab->capacity;
+		stats->in_use_objects += slab->in_use;
+		stats->free_objects += slab->capacity - slab->in_use;
+		stats->reserved_bytes += slab->len;
+		stats->in_use_bytes += slab->in_use * cache->obj_size;
+		stats->free_bytes += (slab->capacity - slab->in_use) * cache->obj_size;
+		stats->metadata_bytes += sizeof(*slab);
+	}
+}
+
+void slab_get_stats(struct slab_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	*stats = (struct slab_stats){ 0 };
+	uint32_t lock_flags = allocator_lock_acquire();
+	list_for_each(&slab_caches) {
+		slab_cache_t *cache = list_entry(it, slab_cache_t, list);
+		stats->cache_count++;
+		stats->metadata_bytes += sizeof(*cache);
+		slab_accumulate_stats(cache, &cache->partial, stats);
+		slab_accumulate_stats(cache, &cache->full, stats);
+		slab_accumulate_stats(cache, &cache->empty, stats);
+	}
+	allocator_lock_release(lock_flags);
+}
+
 static fatptr_t slab_general_alloc(size_t req)
 {
 	uint32_t lock_flags = allocator_lock_acquire();

@@ -365,6 +365,30 @@ __hot void phy_mem_free(fatptr_t alloc)
 	spin_unlock(&buddy_lock);
 }
 
+void phy_mem_get_stats(struct phy_mem_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	*stats = (struct phy_mem_stats){ 0 };
+	spin_lock(&buddy_lock);
+	if (buddy_bitmap.bitmap == nullptr || buddy_bitmap.levels == 0)
+		goto out;
+	stats->total_bytes = buddy_bitmap.pool_size;
+	stats->bitmap_bytes = buddy_bitmap.bitmap_size;
+	const size_t leaf_nodes = bitmap_get_max_idx(buddy_bitmap.levels - 1);
+	size_t free_pages = 0;
+	for (size_t tree = 0; tree < buddy_bitmap.level_0_count; ++tree)
+		for (size_t page = 0; page < leaf_nodes; ++page)
+			if (!bitmap_get_bit(bitmap_get_index(tree, buddy_bitmap.levels - 1, page)))
+				++free_pages;
+	stats->free_bytes = free_pages * buddy_bitmap.min_block_size;
+	if (stats->free_bytes > stats->total_bytes)
+		stats->free_bytes = stats->total_bytes;
+	stats->allocated_bytes = stats->total_bytes - stats->free_bytes;
+out:
+	spin_unlock(&buddy_lock);
+}
+
 __init static void phy_mem_remove_unreachable(void)
 {
 	size_t reg_ptr = buddy_bitmap.pool_start;

@@ -15,9 +15,11 @@
 
 static struct list_head runqueues[SCHEDULER_CPU_LIMIT];
 static spinlock_t scheduler_lock = { 0 };
+static spinlock_t scheduler_stats_lock = { 0 };
 static bool initialized;
 static uint32_t ticks[SCHEDULER_CPU_LIMIT];
 static bool reschedule_pending[SCHEDULER_CPU_LIMIT];
+static struct scheduler_stats scheduler_stats;
 
 static void runqueue_enqueue(struct list_head *entry, struct list_head *queue)
 {
@@ -30,6 +32,8 @@ void scheduler_init(void)
 	if (initialized)
 		return;
 	spin_lock_init(&scheduler_lock);
+	spin_lock_init(&scheduler_stats_lock);
+	scheduler_stats = (struct scheduler_stats){ 0 };
 	for (size_t i = 0; i < SCHEDULER_CPU_LIMIT; ++i)
 		RESET_LIST_ITEM(&runqueues[i]);
 	initialized = true;
@@ -146,6 +150,10 @@ static void schedule(struct i386_trap_frame *frame, bool rotate)
 		(void)i386_tss_set_current_kernel_stack((uintptr_t)cpu->stack_top);
 		enter_idle = frame != nullptr && (frame->cs & 3u) == 3u;
 	}
+	uint32_t stats_flags = spin_lock_irqsave(&scheduler_stats_lock);
+	if (current != next)
+		++scheduler_stats.context_switches;
+	spin_unlock_irqrestore(&scheduler_stats_lock, stats_flags);
 	spin_unlock_irqrestore(&scheduler_lock, flags);
 	if (enter_direct)
 		i386_context_enter_user(&next_context);
@@ -157,6 +165,17 @@ void scheduler_tick(struct i386_trap_frame *frame)
 {
 	if (!initialized)
 		return;
+	struct cpu_info *accounting_cpu = smp_current_cpu();
+	struct process *accounting_process = accounting_cpu == nullptr ? nullptr :
+		accounting_cpu->current_process;
+	bool accounting_busy = accounting_process != nullptr &&
+		process_get_state(accounting_process) == PROCESS_RUNNING;
+	uint32_t stats_flags = spin_lock_irqsave(&scheduler_stats_lock);
+	++scheduler_stats.total_ticks;
+	if (accounting_busy)
+		++scheduler_stats.busy_ticks;
+	spin_unlock_irqrestore(&scheduler_stats_lock, stats_flags);
+	process_account_cpu_tick(accounting_process);
 	ipc_tick();
 	/* A timer interrupt is also the local wakeup path when the CPU was idle. */
 	struct cpu_info *current_cpu = smp_current_cpu();
@@ -300,6 +319,15 @@ bool scheduler_set_affinity(struct process *process, uint8_t cpu)
 	if (result && cpu != smp_current_cpu_index())
 		smp_send_scheduler_ipi(cpu);
 	return result;
+}
+
+void scheduler_get_stats(struct scheduler_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	uint32_t flags = spin_lock_irqsave(&scheduler_stats_lock);
+	*stats = scheduler_stats;
+	spin_unlock_irqrestore(&scheduler_stats_lock, flags);
 }
 
 [[noreturn]] void scheduler_idle(void)

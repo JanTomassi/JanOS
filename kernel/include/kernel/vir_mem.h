@@ -52,6 +52,14 @@ struct vmm_entry {
 	struct list_head list;
 };
 
+struct vmm_stats {
+	size_t used_bytes;
+	size_t free_bytes;
+	size_t used_ranges;
+	size_t free_ranges;
+	size_t metadata_bytes;
+};
+
 void *vmm_phy_addr(const void *vir_addr);
 void *vmm_vir_addr(const void *phy_addr);
 
@@ -78,4 +86,5 @@ const fatptr_t *vmm_kernel_page_directory(void);
 
 struct vmm_entry *vmm_alloc(size_t req_size, uint8_t flags);
 void vmm_free(const void *ptr);
+void vmm_get_stats(struct vmm_stats *stats);
 void vmm_release_init(void);

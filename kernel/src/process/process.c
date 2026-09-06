@@ -40,6 +40,9 @@ struct process {
 	bool exit_complete;
 	uint8_t owner_cpu;
 	uint8_t cpu_affinity;
+	uint64_t cpu_ticks;
+	uint64_t syscall_calls;
+	uint64_t ipc_calls;
 	char name[JANOS_PROCESS_NAME_SIZE];
 	struct process_ipc_wait ipc_wait;
 };
@@ -62,6 +65,17 @@ static void ensure_initialized(void)
 		allocator = get_slab_allocator();
 		initialized = true;
 	}
+}
+
+static uint32_t process_lock_acquire(void)
+{
+	/* The syscall gate preserves IF, so a timer must not re-enter this lock. */
+	return spin_lock_irqsave(&process_lock);
+}
+
+static void process_lock_release(uint32_t flags)
+{
+	spin_unlock_irqrestore(&process_lock, flags);
 }
 
 static struct process *find_pid_locked(process_pid_t pid)
@@ -123,16 +137,16 @@ struct process *process_create(struct process *parent)
 	    process->user_stack == nullptr)
 		goto fail;
 
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	process->pid = allocate_pid_locked();
 	if (process->pid == 0) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		goto fail;
 	}
 	list_add(&process->all, &processes);
 	if (parent != nullptr)
 		list_add(&process->sibling, &parent->children);
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return process;
 
 fail:
@@ -150,17 +164,17 @@ struct process *process_create_child(process_pid_t parent_pid)
 	struct process *process = process_create(nullptr);
 	if (process == nullptr)
 		return nullptr;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	struct process *parent = find_pid_locked(parent_pid);
 	if (parent == nullptr || parent->state == PROCESS_ZOMBIE ||
 		parent->state == PROCESS_DEAD) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		process_destroy(process);
 		return nullptr;
 	}
 	process->parent = parent;
 	list_add(&process->sibling, &parent->children);
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return process;
 }
 
@@ -170,13 +184,13 @@ bool process_start(struct process *process, uintptr_t entry, int argc,
 	if (process == nullptr || entry < PAGE_SIZE || entry >= 0xc0000000u)
 		return false;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	struct cpu_info *cpu = smp_current_cpu();
 	if (cpu == nullptr || process->state != PROCESS_NEW) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	void *user_stack_pointer = nullptr;
 	if (!process_user_stack_layout(process->user_stack, argc, argv,
 	                               &user_stack_pointer))
@@ -187,9 +201,9 @@ bool process_start(struct process *process, uintptr_t entry, int argc,
 		!i386_context_init_user(&context, entry, (uintptr_t)user_stack_pointer,
 			(uintptr_t)page_directory->ptr, I386_EFLAGS_USER_DEFAULT))
 		return false;
-	spin_lock(&process_lock);
+	process_flags = process_lock_acquire();
 	if (process->state != PROCESS_NEW) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	process->user_entry = entry;
@@ -213,12 +227,12 @@ bool process_start(struct process *process, uintptr_t entry, int argc,
 		process->owner_cpu = smp_current_cpu_index();
 		process->cpu_affinity = process->owner_cpu;
 	}
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	if (cpu->current_process == process && !i386_tss_init_current()) {
-		spin_lock(&process_lock);
+		process_flags = process_lock_acquire();
 		cpu->current_process = nullptr;
 		process->state = PROCESS_NEW;
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	if (process->state == PROCESS_READY)
@@ -254,20 +268,20 @@ void process_destroy(struct process *process)
 	if (process == nullptr)
 		return;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (process == process_current() ||
 	    (process->state != PROCESS_NEW &&
 	     (process->state != PROCESS_ZOMBIE || !process->exit_complete)) ||
 	    process->children.next != &process->children ||
 	    process->waiting_on != nullptr) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return;
 	}
 	process->state = PROCESS_DEAD;
 	list_rm(&process->all);
 	if (process->parent != nullptr)
 		list_rm(&process->sibling);
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	process_release(process);
 }
 
@@ -332,15 +346,15 @@ bool process_set_state(struct process *process, enum process_state state)
 	if (process == nullptr || state < PROCESS_NEW || state > PROCESS_DEAD)
 		return false;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (process->state == PROCESS_DEAD ||
 	    (state == PROCESS_NEW && process->state != PROCESS_NEW) ||
 	    (process->state == PROCESS_ZOMBIE && state != PROCESS_DEAD)) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	process->state = state;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 
@@ -416,9 +430,9 @@ void process_exit(struct process *process, int status)
 		process_exit_current(status);
 		return;
 	}
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (process->state != PROCESS_NEW) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return;
 	}
 	if (process->waiting_on != nullptr) {
@@ -427,7 +441,7 @@ void process_exit(struct process *process, int status)
 	}
 	process->status = status;
 	process->state = PROCESS_ZOMBIE;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	process_service_process_exiting(process);
 	(void)framebuffer_console_release(process);
 	framebuffer_capability_revoke_process(process);
@@ -442,17 +456,17 @@ void process_exit(struct process *process, int status)
 [[noreturn]] void process_exit_current(int status)
 {
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	struct cpu_info *cpu = smp_current_cpu();
 	struct process *process = cpu == nullptr ? nullptr : cpu->current_process;
 	if (process == nullptr) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		__asm__ volatile("cli" ::: "memory", "cc");
 		for (;;)
 			__asm__ volatile("hlt");
 	}
 	if (process->state == PROCESS_ZOMBIE || process->state == PROCESS_DEAD) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		__asm__ volatile("cli" ::: "memory", "cc");
 		for (;;)
 			__asm__ volatile("hlt");
@@ -464,7 +478,7 @@ void process_exit(struct process *process, int status)
 		process->waiting_on = nullptr;
 	}
 	cpu->current_process = nullptr;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	process_service_process_exiting(process);
 	(void)framebuffer_console_release(process);
 	framebuffer_capability_revoke_process(process);
@@ -489,11 +503,11 @@ struct process *process_find_child(const struct process *parent, process_pid_t p
 	if (parent == nullptr)
 		return nullptr;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	struct process *result = find_pid_locked(pid);
 	if (result != nullptr && result->parent != parent)
 		result = nullptr;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return result;
 }
 
@@ -502,9 +516,9 @@ bool process_exists(process_pid_t pid)
 	if (pid == 0)
 		return false;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	bool result = find_pid_locked(pid) != nullptr;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return result;
 }
 
@@ -513,9 +527,9 @@ struct process *process_find_pid(process_pid_t pid)
 	if (pid == 0)
 		return nullptr;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	struct process *result = find_pid_locked(pid);
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return result;
 }
 
@@ -539,7 +553,7 @@ int32_t process_snapshot(size_t index, struct janos_process_info *info)
 	if (info == nullptr)
 		return -JANOS_EINVAL;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	size_t current = 0;
 	struct process *found = nullptr;
 	list_for_each(&processes) {
@@ -550,7 +564,7 @@ int32_t process_snapshot(size_t index, struct janos_process_info *info)
 	}
 	if (found != nullptr)
 		process_fill_snapshot(found, info);
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return found == nullptr ? -JANOS_ENOENT : 0;
 }
 
@@ -559,12 +573,83 @@ int32_t process_snapshot_pid(process_pid_t pid, struct janos_process_info *info)
 	if (pid == 0 || info == nullptr)
 		return -JANOS_EINVAL;
 	ensure_initialized();
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	struct process *found = find_pid_locked(pid);
 	if (found != nullptr)
 		process_fill_snapshot(found, info);
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return found == nullptr ? -JANOS_ENOENT : 0;
+}
+
+void process_account_cpu_tick(struct process *process)
+{
+	if (process == nullptr)
+		return;
+	ensure_initialized();
+	uint32_t process_flags = process_lock_acquire();
+	if (process->state == PROCESS_RUNNING)
+		++process->cpu_ticks;
+	process_lock_release(process_flags);
+}
+
+void process_account_syscall(struct process *process, uint32_t number)
+{
+	if (process == nullptr)
+		return;
+	ensure_initialized();
+	uint32_t process_flags = process_lock_acquire();
+	++process->syscall_calls;
+	if (number >= JANOS_SYS_IPC_ENDPOINT_CREATE &&
+		number <= JANOS_SYS_IPC_CALL)
+		++process->ipc_calls;
+	process_lock_release(process_flags);
+}
+
+void process_account_current_syscall(uint32_t number)
+{
+	process_account_syscall(process_current(), number);
+}
+
+static void process_fill_resource(const struct process *process,
+                                  struct janos_resource_process *record)
+{
+	struct address_space_stats space_stats;
+	address_space_get_stats(process->space, &space_stats);
+	*record = (struct janos_resource_process){
+		.pid = process->pid,
+		.state = (uint32_t)process->state,
+		.cpu = process->owner_cpu,
+		.affinity = process->cpu_affinity,
+		.address_space = address_space_id(process->space),
+		.mapping_count = (uint32_t)space_stats.mapping_count,
+		.cpu_ticks = process->cpu_ticks,
+		.syscall_calls = process->syscall_calls,
+		.ipc_calls = process->ipc_calls,
+		.virtual_bytes = space_stats.virtual_bytes,
+		.owned_bytes = space_stats.owned_bytes,
+		.borrowed_bytes = space_stats.borrowed_bytes,
+		.metadata_bytes = space_stats.metadata_bytes,
+	};
+	memcpy(record->name, process->name, sizeof(record->name));
+}
+
+size_t process_get_resource_stats(struct janos_resource_process *out,
+                                  size_t capacity, size_t *total)
+{
+	if (total == nullptr)
+		return 0;
+	*total = 0;
+	ensure_initialized();
+	uint32_t process_flags = process_lock_acquire();
+	list_for_each(&processes) {
+		struct process *process = list_entry(it, struct process, all);
+		if (*total < capacity && out != nullptr)
+			process_fill_resource(process, &out[*total]);
+		++*total;
+	}
+	size_t copied = *total < capacity ? *total : capacity;
+	process_lock_release(process_flags);
+	return copied;
 }
 
 size_t process_child_count(const struct process *parent)
@@ -572,10 +657,10 @@ size_t process_child_count(const struct process *parent)
 	if (parent == nullptr)
 		return 0;
 	size_t count = 0;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	list_for_each(&parent->children)
 		++count;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return count;
 }
 
@@ -659,15 +744,15 @@ bool process_wait_requeue(struct process *process, struct wait_queue *from,
 	if (process == nullptr || from == nullptr || to == nullptr ||
 	    process->waiting_on != from || process_get_state(process) != PROCESS_BLOCKED)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (process->waiting_on != from || process->state != PROCESS_BLOCKED) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	list_rm(&process->wait_link);
 	list_add(&process->wait_link, &to->waiters);
 	process->waiting_on = to;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 
@@ -676,16 +761,16 @@ bool process_ipc_wait_begin(struct process *process, uint32_t syscall,
 {
 	if (process == nullptr)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (process->ipc_wait.active) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	process->ipc_wait = (struct process_ipc_wait){
 		.active = true, .syscall = syscall, .user_buffer = (uint32_t)user_buffer,
 		.deadline = deadline,
 	};
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 
@@ -693,9 +778,9 @@ bool process_ipc_wait_active(const struct process *process)
 {
 	if (process == nullptr)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	bool active = process->ipc_wait.active;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return active;
 }
 
@@ -703,9 +788,9 @@ uint32_t process_ipc_wait_deadline(const struct process *process)
 {
 	if (process == nullptr)
 		return 0;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	uint32_t deadline = process->ipc_wait.deadline;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return deadline;
 }
 
@@ -713,9 +798,9 @@ uintptr_t process_ipc_wait_reply_buffer(const struct process *process)
 {
 	if (process == nullptr)
 		return 0;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	uintptr_t buffer = process->ipc_wait.active ? process->ipc_wait.user_buffer : 0;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return buffer;
 }
 
@@ -724,14 +809,14 @@ bool process_ipc_wait_set_message(struct process *process, uint32_t endpoint,
 {
 	if (process == nullptr || message == nullptr)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (!process->ipc_wait.active) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	process->ipc_wait.endpoint = endpoint;
 	process->ipc_wait.message = *message;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 
@@ -740,14 +825,14 @@ bool process_ipc_wait_get_message(const struct process *process, uint32_t *endpo
 {
 	if (process == nullptr || endpoint == nullptr || message == nullptr)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (!process->ipc_wait.active) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	*endpoint = process->ipc_wait.endpoint;
 	*message = process->ipc_wait.message;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 
@@ -756,9 +841,9 @@ bool process_ipc_wait_complete(struct process *process, int32_t result,
 {
 	if (process == nullptr)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (!process->ipc_wait.active) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	bool copied = true;
@@ -773,7 +858,7 @@ bool process_ipc_wait_complete(struct process *process, int32_t result,
 		process->ipc_wait.message = *message;
 	process->saved_context.eax = (uint32_t)result;
 	process->ipc_wait.active = false;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 
@@ -787,13 +872,13 @@ bool process_ipc_wait_save_context(struct process *process,
 {
 	if (process == nullptr || context == nullptr)
 		return false;
-	spin_lock(&process_lock);
+	uint32_t process_flags = process_lock_acquire();
 	if (!process->ipc_wait.active) {
-		spin_unlock(&process_lock);
+		process_lock_release(process_flags);
 		return false;
 	}
 	process->saved_context = *context;
-	spin_unlock(&process_lock);
+	process_lock_release(process_flags);
 	return true;
 }
 

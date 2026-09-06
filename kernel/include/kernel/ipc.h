@@ -1,10 +1,30 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct process;
 struct janos_ipc_message;
+
+struct ipc_stats {
+	size_t endpoint_count;
+	size_t capability_count;
+	size_t waiter_count;
+	size_t queued_bytes;
+	size_t pending_bytes;
+	size_t storage_bytes;
+	size_t queue_storage_bytes;
+	size_t capability_storage_bytes;
+	size_t pending_storage_bytes;
+	uint64_t messages_sent;
+	uint64_t messages_received;
+	uint64_t replies;
+	uint64_t notifications;
+	uint64_t blocked;
+	uint64_t payload_sent_bytes;
+	uint64_t payload_received_bytes;
+};
 
 /* Initialize endpoint storage and its wait queues; safe to call repeatedly. */
 void ipc_init(void);
@@ -32,3 +52,4 @@ bool ipc_kernel_notify(uint32_t endpoint, uint32_t type, uint32_t value);
 
 /* Wake a receiver waiting on an endpoint when an external event makes progress. */
 void ipc_wake_receiver(uint32_t endpoint);
+void ipc_get_stats(struct ipc_stats *stats);

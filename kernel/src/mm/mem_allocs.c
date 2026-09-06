@@ -80,6 +80,9 @@ static LIST_HEAD(tags_list);
 static slab_cache_t *malloc_tag_cache = nullptr;
 static slab_cache_t *phy_mem_tag_cache = nullptr;
 static slab_cache_t *phy_mem_link_cache = nullptr;
+static size_t live_malloc_tag_count;
+static size_t live_phy_mem_link_count;
+static size_t live_phy_mem_tag_count;
 
 #ifdef DEBUG
 char *get_str_type_struct(type_struct_t type)
@@ -212,7 +215,7 @@ void mem_give_tag(mem_malloc_tag_t *tag)
 	struct list_head *rm_chain_elm;
 	while (rm_chain_elm = list_pop(&tag->phy_chain), rm_chain_elm != nullptr) {
 		mem_phy_mem_link_t *link = list_entry(rm_chain_elm, mem_phy_mem_link_t, list);
-		mem_give_phy_mem_link(link);
+	mem_give_phy_mem_link(link);
 	}
 
 	list_rm(&tag->list);
@@ -223,6 +226,8 @@ void mem_give_tag(mem_malloc_tag_t *tag)
 	tag->type = FREE;
 #endif
 	slab_free_obj(malloc_tag_cache, (fatptr_t){ .ptr = tag, .len = sizeof(*tag) });
+	if (live_malloc_tag_count != 0)
+		--live_malloc_tag_count;
 }
 
 mem_malloc_tag_t *mem_get_tag()
@@ -237,6 +242,7 @@ mem_malloc_tag_t *mem_get_tag()
 	mem_malloc_tag_t *tag = tag_obj.ptr;
 	RESET_LIST_ITEM(&tag->phy_chain);
 	RESET_LIST_ITEM(&tag->list);
+	++live_malloc_tag_count;
 
 #ifdef DEBUG
 	tag->type = USED;
@@ -257,6 +263,8 @@ void mem_give_phy_mem_link(mem_phy_mem_link_t *link)
 
 	list_rm(&link->list);
 	slab_free_obj(phy_mem_link_cache, (fatptr_t){ .ptr = link, .len = sizeof(*link) });
+	if (live_phy_mem_link_count != 0)
+		--live_phy_mem_link_count;
 
 #ifdef DEBUG
 	link->type = FREE;
@@ -274,6 +282,7 @@ mem_phy_mem_link_t *mem_get_phy_mem_link()
 
 	mem_phy_mem_link_t *tag = link_obj.ptr;
 	RESET_LIST_ITEM(&tag->list);
+	++live_phy_mem_link_count;
 
 #ifdef DEBUG
 	tag->type = USED;
@@ -291,6 +300,8 @@ void mem_give_phy_mem_tag(mem_phy_mem_tag_t *tag)
 	if (tag->ref_cnt != 0)
 		return;
 	slab_free_obj(phy_mem_tag_cache, (fatptr_t){ .ptr = tag, .len = sizeof(*tag) });
+	if (live_phy_mem_tag_count != 0)
+		--live_phy_mem_tag_count;
 
 #ifdef DEBUG
 	tag->type = FREE;
@@ -307,6 +318,7 @@ mem_phy_mem_tag_t *mem_get_phy_mem_tag()
 		return nullptr;
 
 	mem_phy_mem_tag_t *tag = tag_obj.ptr;
+	++live_phy_mem_tag_count;
 
 #ifdef DEBUG
 	tag->type = USED;
@@ -459,4 +471,27 @@ continue_curr:
 void mem_unregister_tag(mem_malloc_tag_t *tag)
 {
 	mem_remove_tag(tag, &tags_list);
+}
+
+void mem_get_allocator_stats(struct allocator_stats *stats)
+{
+	if (stats == nullptr)
+		return;
+	*stats = (struct allocator_stats){ 0 };
+	uint32_t lock_flags = allocator_lock_acquire();
+	list_for_each(&tags_list) {
+		const mem_malloc_tag_t *tag = list_entry(it, mem_malloc_tag_t, list);
+		++stats->region_count;
+		stats->reserved_bytes += tag->size;
+		stats->used_bytes += tag->used;
+	}
+	stats->free_bytes = stats->reserved_bytes >= stats->used_bytes
+		? stats->reserved_bytes - stats->used_bytes : 0;
+	stats->malloc_tag_count = live_malloc_tag_count;
+	stats->phy_mem_link_count = live_phy_mem_link_count;
+	stats->phy_mem_tag_count = live_phy_mem_tag_count;
+	stats->metadata_bytes = live_malloc_tag_count * sizeof(mem_malloc_tag_t) +
+		live_phy_mem_link_count * sizeof(mem_phy_mem_link_t) +
+		live_phy_mem_tag_count * sizeof(mem_phy_mem_tag_t);
+	allocator_lock_release(lock_flags);
 }
