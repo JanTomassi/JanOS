@@ -63,6 +63,7 @@ void *process_user_stack_pointer(const struct process *process);
 
 enum process_state process_get_state(const struct process *process);
 uint8_t process_owner_cpu(const struct process *process);
+void process_set_owner_cpu(struct process *process, uint8_t cpu);
 uint8_t process_cpu_affinity(const struct process *process);
 bool process_set_state(struct process *process, enum process_state state);
 int process_exit_status(const struct process *process);
@@ -100,6 +101,8 @@ struct list_head *process_run_link(struct process *);
 struct process *process_from_run_link(struct list_head *);
 bool process_is_queued(const struct process *);
 void process_set_queued(struct process *, bool);
+uint8_t process_queued_cpu(const struct process *);
+void process_set_queued_cpu(struct process *, uint8_t);
 bool process_set_affinity(struct process *, uint8_t);
 struct wait_queue *process_waiting_queue(const struct process *);
 

@@ -36,6 +36,7 @@ struct process {
 	struct wait_queue *waiting_on;
 	struct list_head run_link;
 	bool queued;
+	uint8_t queued_cpu;
 	/* Published only after the reaper has stopped using the process. */
 	bool exit_complete;
 	uint8_t owner_cpu;
@@ -123,6 +124,7 @@ struct process *process_create(struct process *parent)
 		.parent = parent,
 		.owner_cpu = PROCESS_CPU_UNASSIGNED,
 		.cpu_affinity = PROCESS_CPU_UNASSIGNED,
+		.queued_cpu = PROCESS_CPU_UNASSIGNED,
 	};
 	RESET_LIST_ITEM(&process->all);
 	RESET_LIST_ITEM(&process->children);
@@ -334,6 +336,12 @@ enum process_state process_get_state(const struct process *process)
 uint8_t process_owner_cpu(const struct process *process)
 {
 	return process == nullptr ? PROCESS_CPU_UNASSIGNED : process->owner_cpu;
+}
+
+void process_set_owner_cpu(struct process *process, uint8_t cpu)
+{
+	if (process != nullptr)
+		process->owner_cpu = cpu;
 }
 
 uint8_t process_cpu_affinity(const struct process *process)
@@ -920,6 +928,17 @@ void process_set_queued(struct process *process, bool queued)
 {
 	if (process != nullptr)
 		process->queued = queued;
+}
+
+uint8_t process_queued_cpu(const struct process *process)
+{
+	return process == nullptr ? PROCESS_CPU_UNASSIGNED : process->queued_cpu;
+}
+
+void process_set_queued_cpu(struct process *process, uint8_t cpu)
+{
+	if (process != nullptr)
+		process->queued_cpu = cpu;
 }
 
 bool process_set_affinity(struct process *process, uint8_t cpu)
