@@ -461,6 +461,8 @@ void smp_init(struct multiboot_tag *acpi_tag)
 	}
 
 	cleanup_ap_trampoline();
+	/* APs start their local timers in ap_main; initialize the BSP as well. */
+	lapic_timer_init();
 
 	for (size_t i = 0; i < cpu_count; i++)
 		mprint("CPU %u (APIC %u): %s\n", i, cpus[i].apic_id,
