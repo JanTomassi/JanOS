@@ -38,6 +38,8 @@ Every test is registered with Meson. The current suites contain:
   and boundary cases.
 - `host:qemu-harness`: host-only success, missing-marker, wrong-exit, and
   timeout checks for the QEMU harness.
+- `host:application-disk-layout`: verifies that the normal disk excludes
+  `FBCLIENT` and the framebuffer test disk includes it.
 - `host:scheduler-alternation`, `host:ipc-state`, and `host:pingpong`: pure
   protocol/model tests for behavior not yet separable from privileged kernel
   state.
@@ -79,6 +81,7 @@ tests/
 │   ├── test.h
 │   ├── calc_test.c
 │   ├── boot_log_test.c
+│   ├── application_disk_layout.sh
 │   ├── display_session_test.c
 │   ├── elf_loader_test.c
 │   ├── fat16_test.c
@@ -245,11 +248,11 @@ normal boot image, while `JanOS-pingpong.iso` uses the test kernel and loads the
 `PINGPONG` application from the accompanying FAT16 disk.
 
 The framebuffer integration test is separate again: `JanOS-framebuffer.iso`
-uses the test kernel and loads `FBSERVER`, `FBCLIENT`, and `JANOS.PSF` from the
-accompanying FAT16 disk. Normal `JanOS.iso` does not contain application or
-font modules. The guest requires `FBSERVER_READY`, `FBCLIENT_PASS`,
-`FBCLIENT_UNAVAILABLE_PASS`, and a distinct-page-directory `FBTEST_SPACE`
-marker.
+uses the test kernel and loads `FBSERVER`, `FBCLIENT`, and `JANOS.PSF` from its
+dedicated `framebuffer-disk.img`. The normal `calc-disk.img` excludes
+`FBCLIENT`; its layout is checked separately before integration tests run. The
+guest requires `FBSERVER_READY`, `FBCLIENT_PASS`, `FBCLIENT_UNAVAILABLE_PASS`,
+and a distinct-page-directory `FBTEST_SPACE` marker.
 
 Each assertion reports a stable serial marker:
 

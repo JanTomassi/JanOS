@@ -14,11 +14,11 @@ the server page directory. Destroying that mapping unmaps the page-table
 entries but never returns the display range to the physical allocator.
 
 The normal `JanOS.iso` contains only the kernel. The accompanying FAT16
-application disk contains `calc`, `fbserver`, `fbclient`, and `JANOS.PSF`.
-During normal boot the kernel creates the framebuffer capability and loads only
-the server from that disk. `fbclient` remains a dedicated test client, and
-`JanOS-framebuffer.iso` is the isolated guest image for the framebuffer protocol
-test.
+application disk contains `calc`, `fbserver`, `pingpong`, the process services,
+the shell, and `JANOS.PSF`. During normal boot the kernel creates the framebuffer
+capability and loads only the server from that disk. `fbclient` is kept on the
+separate `framebuffer-disk.img` used by `JanOS-framebuffer.iso`, the isolated
+guest image for the framebuffer protocol test.
 
 The client uses `janos_ipc_call()` and reports success only after validating a
 reply for every operation. Calling an unavailable or stale endpoint returns

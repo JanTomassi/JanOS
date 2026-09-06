@@ -154,7 +154,6 @@ for _ in $(seq 1 45); do
 		grep -Eq '^2[[:space:]]*$' "$log" && \
 		grep -Eq '^3[[:space:]]*$' "$log" && \
 		! grep -Eq 'name=calc state=(blocked|zombie)' "$log" && \
-		! grep -Eq 'name=fbclient state=zombie' "$log" && \
 		! grep -q 'clear: framebuffer service unavailable' "$log" && \
 		[ "$(grep -c 'help ps info font calc resmon clear exit' "$log")" -ge 2 ]; then
 		exit 0

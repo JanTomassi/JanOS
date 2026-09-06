@@ -58,8 +58,9 @@ if get_option('kernel_tests')
   test(
     'framebuffer-guest',
     sh,
-    args: [framebuffer_guest_test, qemu, janos_framebuffer_iso, calc_disk.full_path()],
-    depends: [janos_framebuffer_iso, calc_disk],
+    args: [framebuffer_guest_test, qemu, janos_framebuffer_iso,
+      framebuffer_disk.full_path()],
+    depends: [janos_framebuffer_iso, framebuffer_disk],
     timeout: 40,
     is_parallel: false,
     suite: 'qemu',

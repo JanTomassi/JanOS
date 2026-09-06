@@ -14,6 +14,5 @@ fbclient_app = executable(
   ],
   link_args: ['-nostdlib', '-no-pie', '-Wl,-T,' + user_linker_script],
   link_depends: files('../../libc/linker/i386/user.ld'),
-  install: true,
-  install_dir: get_option('bindir'),
+  install: false,
 )

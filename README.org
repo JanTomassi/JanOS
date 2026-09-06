@@ -10,9 +10,11 @@ serial/VGA output, PCI, AHCI/ATA storage, FAT16, processes, static ELF loading,
 and a small syscall ABI. The bundled calculator runs in ring 3.
 
 Kernel diagnostics continue to use serial independently of the userspace
-framebuffer service. The application disk contains `calc`, `fbserver`,
-`fbclient`, `pingpong`, and the PSF2 font, so disk boot displays userspace
-output while serial remains available for debugging and automated tests.
+framebuffer service. The normal application disk contains `calc`, `fbserver`,
+`pingpong`, and the PSF2 font, so disk boot displays userspace output while
+serial remains available for debugging and automated tests. The framebuffer
+integration image uses a separate test disk containing `fbserver`, `fbclient`,
+and the font.
 
 ** Build
 

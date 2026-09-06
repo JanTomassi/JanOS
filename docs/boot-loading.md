@@ -10,17 +10,20 @@ The `calc-disk` Meson target creates the FAT16 application disk and stores:
 ```text
 CALC
 FBSERVER
-FBCLIENT
 PINGPONG
+PROCSERV
+INPUT
+SHELL
 JANOS.PSF
 ```
 
 `kernel/src/init/main.c` initializes the block-device driver, finds the FAT16
 device containing `CALC`, and uses the same device for all application startup.
 `process_exec_block_device_app()` loads an ELF from the FAT16 root directory,
-maps its segments into a new address space, and starts the process. The
-framebuffer bootstrap uses the same path for `FBSERVER` and `FBCLIENT`, and
-maps `JANOS.PSF` into the framebuffer server as read-only user memory.
+maps its segments into a new address space, and starts the process. The normal
+framebuffer bootstrap loads only `FBSERVER` and maps `JANOS.PSF` into the
+framebuffer server as read-only user memory. `FBCLIENT` is present only on the
+separate framebuffer test disk.
 
 Run the normal disk-backed image with:
 

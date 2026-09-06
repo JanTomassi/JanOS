@@ -162,6 +162,16 @@ test('syscall-registry', syscall_registry_test, suite: 'host')
 test('pci', pci_test, suite: 'host')
 test('libc', libc_test, suite: 'host')
 
+application_disk_layout_test = files('application_disk_layout.sh')
+test(
+  'application-disk-layout',
+  sh,
+  args: [application_disk_layout_test, calc_disk.full_path(),
+    framebuffer_disk.full_path()],
+  depends: [calc_disk, framebuffer_disk],
+  suite: 'host',
+)
+
 python_host = find_program('python3', 'python', native: true, required: false)
 if python_host.found()
   test(

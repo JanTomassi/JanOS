@@ -6,10 +6,12 @@ Add a block-device subsystem that exposes SATA disks through a generic kernel
 interface, reads a FAT16 filesystem, loads the userspace services and
 applications from the filesystem, and starts them as processes.
 
-The normal SATA image contains the root files ~CALC~, ~FBSERVER~, ~FBCLIENT~,
-~PINGPONG~, and ~JANOS.PSF~. The FAT16 volume is unpartitioned and starts at
-LBA 0. Multiboot application modules are retained only for future reference and
-dedicated legacy experiments; they are not part of the production boot path.
+The normal SATA image contains the root files ~CALC~, ~FBSERVER~, ~PINGPONG~,
+the process services, the shell, and ~JANOS.PSF~. The FAT16 volume is
+unpartitioned and starts at LBA 0. The separate framebuffer test disk contains
+~FBSERVER~, ~FBCLIENT~, and ~JANOS.PSF~. Multiboot application modules are
+retained only for future reference and dedicated legacy experiments; they are
+not part of the production boot path.
 
 * Current State
 
@@ -133,8 +135,8 @@ Add a build-time FAT16 image generator under ~tools/~. It should:
 - use fixed image size and geometry;
 - use a fixed volume ID and label;
 - use deterministic timestamps and file ordering;
-- copy the Meson-built application ELFs to the root as ~CALC~, ~FBSERVER~,
-  ~FBCLIENT~, and ~PINGPONG~;
+- copy the Meson-built application ELFs to the normal root as ~CALC~, ~FBSERVER~,
+  and ~PINGPONG~;
 - copy the PSF2 font to the root as ~JANOS.PSF~;
 - write the output under the Meson build directory;
 - verify that the resulting image is a valid FAT16 volume.
@@ -143,8 +145,10 @@ The generated dependency graph should be:
 
 #+begin_example
 application ELFs + font + image generator -> build/calc-disk.img
+fbserver + fbclient + font + test image generator -> build/framebuffer-disk.img
 kernel + grub.cfg                         -> build/JanOS.iso
-ISO + calc-disk.img                       -> QEMU SATA run
+ISO + calc-disk.img                       -> normal QEMU SATA run
+test ISO + framebuffer-disk.img            -> framebuffer QEMU test
 #+end_example
 
 Do not depend on untracked root-level raw images for the normal build.

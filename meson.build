@@ -54,13 +54,21 @@ subdir('apps')
 mkdisk = find_program('tools/mkdisk.sh', native: true)
 calc_disk = custom_target(
   'calc-disk',
-  input: [calc_app, pingpong_app, fbserver_app, fbclient_app, procserv_app,
-    input_app, shell_app,
-    resmon_app,
-    files('data/janos.psf2')],
+  input: [calc_app, pingpong_app, fbserver_app, procserv_app, input_app, shell_app,
+    resmon_app, files('data/janos.psf2')],
   output: 'calc-disk.img',
   command: [sh, mkdisk, '@OUTPUT@', '@INPUT0@', '@INPUT1@', '@INPUT2@',
-    '@INPUT3@', '@INPUT4@', '@INPUT5@', '@INPUT6@', '@INPUT7@', '@INPUT8@'],
+    '@INPUT3@', '@INPUT4@', '@INPUT5@', '@INPUT6@', '@INPUT7@'],
+  build_by_default: false,
+)
+
+mkdisk_framebuffer = find_program('tools/mkdisk-framebuffer.sh', native: true)
+framebuffer_disk = custom_target(
+  'framebuffer-disk',
+  input: [fbserver_app, fbclient_app, files('data/janos.psf2')],
+  output: 'framebuffer-disk.img',
+  command: [sh, mkdisk_framebuffer, '@OUTPUT@', '@INPUT0@', '@INPUT1@',
+    '@INPUT2@'],
   build_by_default: false,
 )
 
