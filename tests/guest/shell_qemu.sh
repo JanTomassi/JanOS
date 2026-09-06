@@ -5,6 +5,7 @@ qemu=$1
 iso=$2
 disk=${3:-}
 smp=${JANOS_QEMU_SMP:-2}
+resmon_stress_count=${JANOS_RESMON_STRESS_COUNT:-0}
 log=$(mktemp)
 keep_log=0
 if [ -n "${JANOS_QEMU_LOG:-}" ]; then
@@ -123,6 +124,13 @@ send_command h e l p ret
 send_command p s ret
 send_command i n f o ret
 send_command f o n t ret
+send_command r e s m o n ret
+if [ "$resmon_stress_count" -gt 0 ]; then
+	for _ in $(seq 1 "$resmon_stress_count"); do
+		send_command r e s m o n ret
+		send_command ret
+	done
+fi
 start_calc
 send_calc_line 4 ret
 leave_calc
@@ -134,7 +142,10 @@ send_command h e l p ret
 send_command up ret
 
 for _ in $(seq 1 45); do
-	if grep -q 'help ps info font calc clear exit' "$log" && \
+	if grep -q 'help ps info font calc resmon clear exit' "$log" && \
+		grep -q 'resmon version=' "$log" && \
+		grep -q 'allocator metadata=' "$log" && \
+		grep -q 'syscalls' "$log" && \
 		grep -q 'framebuffer=' "$log" && \
 		grep -q 'font size=' "$log" && \
 		[ "$(grep -c 'calc started via IPC' "$log")" -ge 3 ] && \
@@ -145,7 +156,7 @@ for _ in $(seq 1 45); do
 		! grep -Eq 'name=calc state=(blocked|zombie)' "$log" && \
 		! grep -Eq 'name=fbclient state=zombie' "$log" && \
 		! grep -q 'clear: framebuffer service unavailable' "$log" && \
-		[ "$(grep -c 'help ps info font calc clear exit' "$log")" -ge 2 ]; then
+		[ "$(grep -c 'help ps info font calc resmon clear exit' "$log")" -ge 2 ]; then
 		exit 0
 	fi
 	if grep -Eq 'KERNEL PANIC|Unhandled exception|User fault:|Kernel page fault:|Slab Allocator.*(unaligned|double free|cross-cache)' "$log"; then

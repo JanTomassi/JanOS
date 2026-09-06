@@ -1,4 +1,6 @@
 #include <janos/syscall.h>
+#include <janos/resource.h>
+#include <janos/process.h>
 
 #include <assert.h>
 #include <elf.h>
@@ -10,6 +12,13 @@ _Static_assert(JANOS_SYS_EXIT == 1, "exit syscall number changed");
 _Static_assert(JANOS_SYS_READ == 3, "read syscall number changed");
 _Static_assert(JANOS_SYS_WRITE == 4, "write syscall number changed");
 _Static_assert(JANOS_SYS_PROCESS_WAIT == 18, "process wait syscall number changed");
+_Static_assert(JANOS_SYS_RESOURCE_SNAPSHOT == 19,
+	"resource snapshot syscall number changed");
+_Static_assert(sizeof(struct janos_process_spawn_app_request) ==
+	JANOS_IPC_PAYLOAD_SIZE, "generic process spawn ABI changed");
+_Static_assert(sizeof(struct janos_resource_snapshot) >
+	JANOS_RESOURCE_MAX_PROCESSES * sizeof(struct janos_resource_process),
+	"resource snapshot header missing");
 
 static unsigned char *read_file(const char *path, size_t *size)
 {

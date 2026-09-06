@@ -16,10 +16,12 @@ struct shell_state {
 	uint32_t framebuffer_endpoint;
 	uint32_t process_endpoint;
 	uint32_t input_endpoint;
-	uint32_t calc_pid;
-	uint32_t calc_endpoint;
-	uint32_t calc_pending_event;
-	bool calc_event_pending;
+	uint32_t foreground_pid;
+	uint32_t foreground_endpoint;
+	uint32_t foreground_pending_event;
+	bool foreground_event_pending;
+	bool foreground_input;
+	char foreground_name[JANOS_PROCESS_NAME_SIZE];
 	char line[SHELL_LINE_SIZE];
 	size_t line_length;
 	char history[SHELL_HISTORY_SIZE][SHELL_LINE_SIZE];
@@ -207,6 +209,42 @@ static int32_t spawn_calc(const struct shell_state *state, const char *argument,
 	return 0;
 }
 
+static int32_t spawn_resmon(const struct shell_state *state, const char *argument,
+	struct janos_process_info *process)
+{
+	if (state->process_endpoint == 0 || argument == nullptr || process == nullptr)
+		return -JANOS_EBADF;
+	size_t length = strlen(argument);
+	if (length >= JANOS_PROCESS_APP_ARGUMENT_SIZE)
+		return -JANOS_EINVAL;
+	struct janos_process_spawn_app_request operation = {
+		.argument_length = length,
+	};
+	memcpy(operation.name, "resmon", sizeof("resmon"));
+	memcpy(operation.argument, argument, length);
+	struct janos_ipc_message request = { .header = {
+		.type = JANOS_PROCESS_MSG_SPAWN_APP,
+		.flags = JANOS_IPC_REQUEST,
+		.length = sizeof(operation),
+	} };
+	memcpy(request.payload, &operation, sizeof(operation));
+	struct janos_ipc_message response;
+	int32_t result = janos_ipc_call(state->process_endpoint, &request,
+		&response, 100);
+	if (result < 0)
+		return result;
+	if (response.header.type != JANOS_PROCESS_MSG_SPAWN_APP ||
+		response.header.flags != JANOS_IPC_REPLY ||
+		response.header.length != sizeof(struct janos_process_spawn_reply))
+		return -JANOS_EFAULT;
+	struct janos_process_spawn_reply reply;
+	memcpy(&reply, response.payload, sizeof(reply));
+	if (reply.status < 0)
+		return reply.status;
+	*process = reply.process;
+	return 0;
+}
+
 static void print_process_list(const struct shell_state *state)
 {
 	for (uint32_t index = 0;; ++index) {
@@ -360,7 +398,7 @@ static void history_down(struct shell_state *state)
 static bool dispatch(struct shell_state *state)
 {
 	if (command_is(state->line, "help")) {
-		print("help ps info font calc clear exit\n");
+		print("help ps info font calc resmon clear exit\n");
 		return true;
 	}
 	if (command_is(state->line, "ps")) {
@@ -394,8 +432,30 @@ static bool dispatch(struct shell_state *state)
 			print("calc started via IPC ");
 			print_process(&process);
 			print("\n");
-			state->calc_pid = process.pid;
-			state->calc_endpoint = endpoint;
+			state->foreground_pid = process.pid;
+			state->foreground_endpoint = endpoint;
+			state->foreground_input = true;
+			memcpy(state->foreground_name, "calc", sizeof("calc"));
+			return false;
+		}
+		return true;
+	}
+	if (command_is(state->line, "resmon")) {
+		const char *argument = command_argument(state->line, "resmon");
+		struct janos_process_info process;
+		int32_t result = spawn_resmon(state, argument, &process);
+		if (result < 0) {
+			print("resmon: spawn failed ");
+			print_uint((uint32_t)-result);
+			print("\n");
+		} else {
+			print("resmon started ");
+			print_process(&process);
+			print("\n");
+			state->foreground_pid = process.pid;
+			state->foreground_endpoint = 0;
+			state->foreground_input = false;
+			memcpy(state->foreground_name, "resmon", sizeof("resmon"));
 			return false;
 		}
 		return true;
@@ -406,10 +466,10 @@ static bool dispatch(struct shell_state *state)
 	return true;
 }
 
-static bool forward_calc_event(const struct shell_state *state, uint32_t event)
+static bool forward_foreground_event(const struct shell_state *state, uint32_t event)
 {
 	for (uint32_t attempt = 0; attempt < JANOS_IPC_QUEUE_SIZE * 2; ++attempt) {
-		int32_t result = janos_ipc_notify(state->calc_endpoint,
+		int32_t result = janos_ipc_notify(state->foreground_endpoint,
 			JANOS_INPUT_MSG_KEY, event);
 		if (result >= 0)
 			return true;
@@ -420,23 +480,26 @@ static bool forward_calc_event(const struct shell_state *state, uint32_t event)
 	return false;
 }
 
-static bool poll_calc(struct shell_state *state)
+static bool poll_foreground(struct shell_state *state)
 {
-	if (state->calc_pid == 0)
+	if (state->foreground_pid == 0)
 		return false;
 	int32_t status;
-	int32_t result = janos_process_wait(state->calc_pid, &status,
+	int32_t result = janos_process_wait(state->foreground_pid, &status,
 		JANOS_PROCESS_WAIT_NOHANG);
 	if (result == 0)
 		return false;
 	if (result < 0) {
-		print("calc: wait failed ");
+		print(state->foreground_name);
+		print(": wait failed ");
 		print_uint((uint32_t)-result);
 		print("\n");
 	}
-	state->calc_pid = 0;
-	state->calc_endpoint = 0;
-	state->calc_event_pending = false;
+	state->foreground_pid = 0;
+	state->foreground_endpoint = 0;
+	state->foreground_event_pending = false;
+	state->foreground_input = false;
+	state->foreground_name[0] = '\0';
 	print("jan> ");
 	return true;
 }
@@ -445,13 +508,15 @@ static void handle_key(struct shell_state *state, uint32_t event)
 {
 	if (!janos_input_event_pressed(event))
 		return;
-	if (state->calc_pid != 0) {
-		if (!forward_calc_event(state, event)) {
-			if (!state->calc_event_pending)
+	if (state->foreground_pid != 0) {
+		if (!state->foreground_input)
+			return;
+		if (!forward_foreground_event(state, event)) {
+			if (!state->foreground_event_pending)
 				print("\ncalc: input delayed\n");
-			state->calc_pending_event = event;
-			state->calc_event_pending = true;
-			(void)poll_calc(state);
+			state->foreground_pending_event = event;
+			state->foreground_event_pending = true;
+			(void)poll_foreground(state);
 		}
 		return;
 	}
@@ -520,18 +585,18 @@ static int server(int argc, char **argv)
 	print("\n");
 	print("jan> ");
 	for (;;) {
-		if (poll_calc(&state))
+		if (poll_foreground(&state))
 			continue;
-		if (state.calc_event_pending) {
-			if (!forward_calc_event(&state, state.calc_pending_event)) {
+		if (state.foreground_event_pending) {
+			if (!forward_foreground_event(&state, state.foreground_pending_event)) {
 				(void)sched_yield();
 				continue;
 			}
-			state.calc_event_pending = false;
+			state.foreground_event_pending = false;
 		}
 		struct janos_ipc_message message;
 		int32_t result = janos_ipc_receive(state.endpoint, &message,
-			state.calc_pid == 0 ? JANOS_IPC_TIMEOUT_INFINITE : 1);
+			state.foreground_pid == 0 ? JANOS_IPC_TIMEOUT_INFINITE : 1);
 		if (result < 0) {
 			if (result == -JANOS_EAGAIN || result == -JANOS_ENOMSG)
 				continue;

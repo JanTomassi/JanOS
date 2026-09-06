@@ -15,6 +15,7 @@
 enum janos_process_message_type {
 	JANOS_PROCESS_MSG_LIST = 0x50520001u,
 	JANOS_PROCESS_MSG_SPAWN_CALC = 0x50520002u,
+	JANOS_PROCESS_MSG_SPAWN_APP = 0x50520003u,
 };
 
 enum janos_process_state {
@@ -51,6 +52,15 @@ struct janos_process_spawn_request {
 	char argument[JANOS_PROCESS_SPAWN_ARGUMENT_SIZE];
 };
 
+#define JANOS_PROCESS_APP_ARGUMENT_SIZE \
+	(JANOS_IPC_PAYLOAD_SIZE - JANOS_PROCESS_NAME_SIZE - sizeof(uint32_t))
+
+struct janos_process_spawn_app_request {
+	char name[JANOS_PROCESS_NAME_SIZE];
+	uint32_t argument_length;
+	char argument[JANOS_PROCESS_APP_ARGUMENT_SIZE];
+};
+
 struct janos_process_spawn_reply {
 	int32_t status;
 	struct janos_process_info process;
@@ -77,6 +87,8 @@ _Static_assert(sizeof(struct janos_process_list_reply) <= JANOS_IPC_PAYLOAD_SIZE
 	"process list reply exceeds IPC payload");
 _Static_assert(sizeof(struct janos_process_spawn_request) == JANOS_IPC_PAYLOAD_SIZE,
 	"process spawn request must fit IPC payload");
+_Static_assert(sizeof(struct janos_process_spawn_app_request) == JANOS_IPC_PAYLOAD_SIZE,
+	"generic process spawn request must fit IPC payload");
 _Static_assert(sizeof(struct janos_process_spawn_reply) <= JANOS_IPC_PAYLOAD_SIZE,
 	"process spawn reply exceeds IPC payload");
 _Static_assert(sizeof(struct janos_process_spawn_result) <= JANOS_IPC_PAYLOAD_SIZE,

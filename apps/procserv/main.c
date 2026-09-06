@@ -35,6 +35,16 @@ static uint32_t parse_uint(const char *text)
 	return value;
 }
 
+static bool bounded_string(const char *text, size_t size)
+{
+	if (text == nullptr || text[0] == '\0')
+		return false;
+	for (size_t i = 0; i < size; ++i)
+		if (text[i] == '\0')
+			return true;
+	return false;
+}
+
 static void reply(uint32_t endpoint, const struct janos_ipc_message *request,
 	const void *payload, size_t length)
 {
@@ -60,6 +70,29 @@ static void reply_error(uint32_t endpoint, const struct janos_ipc_message *reque
 	}
 }
 
+static int32_t spawn_application(uint32_t endpoint,
+	const struct janos_ipc_message *request, const char *name,
+	size_t name_size, const char *argument, size_t argument_length)
+{
+	if (!bounded_string(name, name_size) || argument == nullptr ||
+		argument_length >= JANOS_PROCESS_ARGUMENT_SIZE)
+		return -JANOS_EINVAL;
+	struct janos_process_exec_request spawn = {
+		.parent_pid = request->header.sender,
+		.cpu_affinity = JANOS_PROCESS_CPU_ANY,
+		.argument_length = argument_length,
+	};
+	memcpy(spawn.name, name, name_size);
+	memcpy(spawn.argument, argument, argument_length);
+	struct janos_process_spawn_result result = { 0 };
+	struct janos_process_spawn_reply response = { 0 };
+	response.status = janos_process_spawn(&spawn, &result);
+	response.process = result.process;
+	response.input_endpoint = result.input_endpoint;
+	reply(endpoint, request, &response, sizeof(response));
+	return 0;
+}
+
 static int32_t handle_request(uint32_t endpoint,
 	const struct janos_ipc_message *request)
 {
@@ -80,20 +113,18 @@ static int32_t handle_request(uint32_t endpoint,
 		memcpy(&operation, request->payload, sizeof(operation));
 		if (operation.argument_length >= sizeof(operation.argument))
 			return -JANOS_EINVAL;
-		struct janos_process_exec_request spawn = {
-			.parent_pid = request->header.sender,
-			.cpu_affinity = JANOS_PROCESS_CPU_ANY,
-			.argument_length = operation.argument_length,
-		};
-		memcpy(spawn.name, "calc", sizeof("calc"));
-		memcpy(spawn.argument, operation.argument, operation.argument_length);
-		struct janos_process_spawn_result result = { 0 };
-		struct janos_process_spawn_reply response = { 0 };
-		response.status = janos_process_spawn(&spawn, &result);
-		response.process = result.process;
-		response.input_endpoint = result.input_endpoint;
-		reply(endpoint, request, &response, sizeof(response));
-		return 0;
+		return spawn_application(endpoint, request, "calc", sizeof("calc"),
+			operation.argument, operation.argument_length);
+	}
+	if (request->header.type == JANOS_PROCESS_MSG_SPAWN_APP) {
+		if (request->header.length != sizeof(struct janos_process_spawn_app_request))
+			return -JANOS_EINVAL;
+		struct janos_process_spawn_app_request operation;
+		memcpy(&operation, request->payload, sizeof(operation));
+		if (operation.argument_length >= sizeof(operation.argument))
+			return -JANOS_EINVAL;
+		return spawn_application(endpoint, request, operation.name,
+			sizeof(operation.name), operation.argument, operation.argument_length);
 	}
 	return -JANOS_EINVAL;
 }
