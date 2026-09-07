@@ -7,11 +7,19 @@ disk=${3:-}
 smp=${JANOS_QEMU_SMP:-2}
 resmon_stress_count=${JANOS_RESMON_STRESS_COUNT:-0}
 log=$(mktemp)
+trace_log=${JANOS_QEMU_TRACE_LOG:-}
 keep_log=0
+keep_trace=0
 if [ -n "${JANOS_QEMU_LOG:-}" ]; then
 	log=$JANOS_QEMU_LOG
 	: > "$log"
 	keep_log=1
+fi
+if [ -n "$trace_log" ]; then
+	: > "$trace_log"
+	keep_trace=1
+else
+	trace_log=$(mktemp)
 fi
 monitor=$(mktemp -u)
 qemu_pid=
@@ -23,6 +31,9 @@ cleanup() {
 	fi
 	if [ "$keep_log" -eq 0 ]; then
 		rm -f "$log"
+	fi
+	if [ "$keep_trace" -eq 0 ]; then
+		rm -f "$trace_log"
 	fi
 	rm -f "$monitor"
 }
@@ -42,7 +53,8 @@ fi
 	-device ahci,id=ahci -device ide-hd,drive=os_file,bus=ahci.0 \
 	-drive "id=test_disk1,file=$disk,format=raw,if=none" \
 	-device ide-hd,drive=test_disk1,bus=ahci.1 \
-	-serial "file:$log" -monitor "unix:$monitor,server=on,wait=off" \
+	-serial "file:$log" -debugcon "file:$trace_log" \
+	-global isa-debugcon.iobase=0xe9 -monitor "unix:$monitor,server=on,wait=off" \
 	-display none -no-reboot -snapshot &
 qemu_pid=$!
 

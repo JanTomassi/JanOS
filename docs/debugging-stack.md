@@ -182,11 +182,13 @@ The next agent should preserve these constraints:
 
 1. Do not change the stable syscall numbers, IPC message layout, endpoint
    handle encoding, or on-disk formats for the first tracing implementation.
-2. Do not add a lock, heap allocation, blocking operation, or formatted output
-   to `trace_emit()`.
+2. Keep the normal event-recording path lock-free, allocation-free, and free of
+   formatted output. A full ring may synchronously invoke the raw serial dump.
 3. Do not make normal execution depend on a host decoder being present.
-4. Do not panic merely because a trace ring is full. Record a dropped-event
-   counter and continue; a configurable strict mode may panic in a test build.
+4. When a trace ring reaches capacity, emit a framed serial snapshot, clear the
+   logical ring state, and continue recording. Events attempted while the
+   snapshot is being written are counted as dropped; a configurable strict mode
+   may panic in a test build.
 5. Do not store raw user pointers as if they were durable ownership records.
    Addresses can be recorded as diagnostic values, but ownership must use a
    PID, allocation ID, endpoint handle, or other bounded identity.
@@ -340,7 +342,9 @@ for early boot or low-memory QEMU runs.
 2. Identify the current CPU without allocating or acquiring a kernel lock.
 3. Disable local interrupts briefly, or otherwise protect the per-CPU write
    reservation from an interrupt-level nested writer.
-4. Reserve the next sequence number and overwrite the oldest slot on wrap.
+4. Reserve the next sequence number. When the ring reaches capacity, complete
+   the record and trigger a framed serial dump before starting the next ring
+   generation; do not silently overwrite the oldest record.
 5. Fill every field, including zero values for unused arguments.
 6. Publish the completed event last. A dump reader must be able to reject a
    partially written record.
@@ -357,8 +361,9 @@ section. Do not use a lock around the ring.
 
 ### Reader and overflow rules
 
-The host decoder should reconstruct each CPU ring by sequence number, discard
-torn records, report gaps, and include the ring's `dropped` count in the final
+The host decoder should reconstruct each CPU ring by sequence number, accept
+concatenated framed dumps from successive ring generations, discard torn
+records, report gaps, and include the ring's `dropped` count in the final
 report. A ring snapshot taken while another CPU is writing may contain one
 in-flight record; the record's publish sequence must let the reader reject it.
 
@@ -1191,8 +1196,8 @@ would corrupt the terminal and make failures harder to read.
 
 Preferred transport:
 
-1. Add an optional QEMU `isa-debugcon` or equivalent chardev output for trace
-   frames. Keep `-serial stdio` for human text.
+1. Use the QEMU `isa-debugcon` port `0xe9` for trace frames. Keep COM1
+   (`-serial stdio` or a text log) for human output.
 2. Add a run/debug mode that writes the trace channel to a host file.
 3. On panic or an explicit debug command, emit the framed binary dump through
    that channel.

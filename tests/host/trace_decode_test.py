@@ -23,18 +23,27 @@ def main():
     chunk = DECODER.CHUNK_HEADER.pack(
         DECODER.TRACE_STREAM_CHUNK_MAGIC, DECODER.CHUNK_HEADER.size,
         0, 7, 1, 2, len(event)) + event
+    next_event = DECODER.EVENT.pack(
+        100, 0, 0xbeef, 0, 0, 12, 12, 0x100000002, 4, 3,
+        6, 5, 4, 3, 2, 1)
+    next_chunk = DECODER.CHUNK_HEADER.pack(
+        DECODER.TRACE_STREAM_CHUNK_MAGIC, DECODER.CHUNK_HEADER.size,
+        0, 0, 1, 0, len(next_event)) + next_event
     frame = tuple(range(1, 20))
     crash = DECODER.CRASH.pack(
         DECODER.CRASH_DUMP_MAGIC, 1, DECODER.CRASH.size,
         2, 0, 12, 14, 0xdeadbeef, 0xcafebabe, 17, 0x1000, 0x2000,
         *frame)
 
-    result = DECODER.decode(b'boot text\n' + crash + header + chunk + b'trailer')
+    result = DECODER.decode(
+        b'boot text\n' + crash + header + chunk + header + next_chunk + b'trailer')
     assert len(result.crashes) == 1
     assert result.crashes[0].frame['eip'] == 15
-    assert len(result.events) == 1
+    assert len(result.headers) == 2
+    assert len(result.events) == 2
     assert result.events[0].name == 'UNKNOWN_0xdead'
     assert result.events[0].args == (1, 2, 3, 4, 5, 6)
+    assert result.events[1].sequence == 0
     assert sum(chunk['dropped'] for chunk in result.chunks) == 2
     assert not result.errors
 

@@ -33,6 +33,8 @@ def qemu_command(args):
         '-display', 'none',
         '-monitor', 'none',
         '-serial', 'stdio',
+        '-debugcon', 'file:/dev/null',
+        '-global', 'isa-debugcon.iobase=0xe9',
         '-no-reboot',
         '-snapshot',
         '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04',

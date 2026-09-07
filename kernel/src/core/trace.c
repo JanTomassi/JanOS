@@ -5,6 +5,7 @@
 #include <arch/i386/smp.h>
 
 #include <stddef.h>
+#include <string.h>
 
 #ifdef JANOS_DEBUG_STACK
 struct trace_ring {
@@ -22,6 +23,7 @@ static uint32_t trace_boot_id;
 static uint32_t trace_next_span;
 static uint32_t trace_next_allocation;
 static uint32_t trace_event_count;
+static uint32_t trace_total_dropped;
 static bool trace_initialized;
 static bool trace_smp_ready;
 static bool trace_dumping;
@@ -75,6 +77,22 @@ static uint32_t trace_current_pid(void)
 		return 0;
 	struct cpu_info *cpu = smp_current_cpu();
 	return cpu == nullptr ? 0 : process_pid(cpu->current_process);
+}
+
+static void trace_note_drop(struct trace_ring *ring)
+{
+	__atomic_add_fetch(&ring->dropped, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&trace_total_dropped, 1, __ATOMIC_RELAXED);
+}
+
+static void trace_wait_for_writers(uint8_t skip_cpu)
+{
+	for (size_t cpu = 0; cpu < TRACE_CPU_LIMIT; ++cpu) {
+		if (cpu == skip_cpu)
+			continue;
+		while (__atomic_load_n(&rings[cpu].recursion_depth, __ATOMIC_ACQUIRE) != 0)
+			__asm__ volatile("pause" ::: "memory");
+	}
 }
 #else
 static bool trace_initialized;
@@ -131,7 +149,7 @@ void trace_init(void)
 {
 #ifdef JANOS_DEBUG_STACK
 	for (size_t cpu = 0; cpu < TRACE_CPU_LIMIT; ++cpu) {
-		rings[cpu] = (struct trace_ring){ 0 };
+		memset(&rings[cpu], 0, sizeof(rings[cpu]));
 		rings[cpu].enabled = 1;
 		rings[cpu].generation = 1;
 	}
@@ -142,6 +160,7 @@ void trace_init(void)
 	trace_next_span = 0;
 	trace_next_allocation = 0;
 	trace_event_count = 0;
+	trace_total_dropped = 0;
 	trace_dumping = false;
 	trace_smp_ready = false;
 	trace_initialized = true;
@@ -195,20 +214,35 @@ void trace_emit(enum trace_event_type event, uint8_t flags,
 	uint32_t arg3, uint32_t arg4, uint32_t arg5)
 {
 #ifdef JANOS_DEBUG_STACK
-	if (!trace_initialized || __atomic_load_n(&trace_dumping, __ATOMIC_ACQUIRE) ||
-		(trace_mask & trace_category(event)) == 0)
+	if (!trace_initialized || (trace_mask & trace_category(event)) == 0)
 		return;
 	uint8_t slot_index = trace_cpu_slot();
 	struct trace_ring *ring = &rings[slot_index];
-	if (!ring->enabled || ring->recursion_depth != 0)
+	if (!ring->enabled)
 		return;
 
 	uint32_t irq_flags;
 	__asm__ volatile("pushfl; popl %0; cli" : "=r"(irq_flags) : : "memory", "cc");
-	++ring->recursion_depth;
+	if (ring->recursion_depth != 0) {
+		__asm__ volatile("pushl %0; popfl" : : "r"(irq_flags) : "memory", "cc");
+		return;
+	}
+	__atomic_store_n(&ring->recursion_depth, 1, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&trace_dumping, __ATOMIC_ACQUIRE)) {
+		trace_note_drop(ring);
+		__atomic_store_n(&ring->recursion_depth, 0, __ATOMIC_RELEASE);
+		__asm__ volatile("pushl %0; popfl" : : "r"(irq_flags) : "memory", "cc");
+		return;
+	}
+	bool flush = false;
+	if (ring->next_sequence >= TRACE_RING_CAPACITY) {
+		trace_note_drop(ring);
+		__atomic_store_n(&ring->recursion_depth, 0, __ATOMIC_RELEASE);
+		__asm__ volatile("pushl %0; popfl" : : "r"(irq_flags) : "memory", "cc");
+		trace_dump_serial();
+		return;
+	}
 	uint32_t sequence = ring->next_sequence++;
-	if (sequence >= TRACE_RING_CAPACITY)
-		++ring->dropped;
 	struct trace_event *record = &ring->events[sequence % TRACE_RING_CAPACITY];
 	uint32_t pid = trace_current_pid();
 	if (context.trace_id == 0)
@@ -228,8 +262,11 @@ void trace_emit(enum trace_event_type event, uint8_t flags,
 	};
 	__asm__ volatile("" ::: "memory");
 	__atomic_add_fetch(&trace_event_count, 1, __ATOMIC_RELAXED);
-	--ring->recursion_depth;
+	flush = ring->next_sequence == TRACE_RING_CAPACITY;
+	__atomic_store_n(&ring->recursion_depth, 0, __ATOMIC_RELEASE);
 	__asm__ volatile("pushl %0; popfl" : : "r"(irq_flags) : "memory", "cc");
+	if (flush)
+		trace_dump_serial();
 #else
 	(void)event;
 	(void)flags;
@@ -249,6 +286,9 @@ void trace_dump_serial(void)
 	if (!trace_initialized ||
 		__atomic_test_and_set(&trace_dumping, __ATOMIC_ACQUIRE))
 		return;
+	uint8_t current_cpu = trace_cpu_slot();
+	bool current_writer = rings[current_cpu].recursion_depth != 0;
+	trace_wait_for_writers(current_writer ? current_cpu : TRACE_CPU_UNKNOWN);
 	struct trace_stream_header header = {
 		.magic = TRACE_STREAM_MAGIC,
 		.version = TRACE_STREAM_VERSION,
@@ -265,19 +305,26 @@ void trace_dump_serial(void)
 		uint32_t count = ring->next_sequence < TRACE_RING_CAPACITY ?
 			ring->next_sequence : TRACE_RING_CAPACITY;
 		uint32_t first = ring->next_sequence - count;
+		uint32_t dropped = __atomic_load_n(&ring->dropped, __ATOMIC_RELAXED);
 		struct trace_chunk_header chunk = {
 			.magic = TRACE_STREAM_CHUNK_MAGIC,
 			.header_size = sizeof(chunk),
 			.cpu = cpu,
 			.first_sequence = first,
 			.event_count = count,
-			.dropped = ring->dropped,
+			.dropped = dropped,
 			.payload_size = count * sizeof(struct trace_event),
 		};
 		serial_write_raw((const uint8_t *)&chunk, sizeof(chunk));
 		for (uint32_t sequence = first; sequence < ring->next_sequence; ++sequence) {
 			struct trace_event record = ring->events[sequence % TRACE_RING_CAPACITY];
 			serial_write_raw((const uint8_t *)&record, sizeof(record));
+		}
+		if (!(current_writer && cpu == current_cpu)) {
+			(void)__atomic_fetch_sub(&ring->dropped, dropped, __ATOMIC_RELAXED);
+			ring->next_sequence = 0;
+			if (++ring->generation == 0)
+				ring->generation = 1;
 		}
 	}
 	__atomic_clear(&trace_dumping, __ATOMIC_RELEASE);
@@ -288,9 +335,7 @@ void trace_get_loss(uint32_t *dropped, uint32_t *events)
 {
 #ifdef JANOS_DEBUG_STACK
 	if (dropped != nullptr) {
-		*dropped = 0;
-		for (size_t cpu = 0; cpu < TRACE_CPU_LIMIT; ++cpu)
-			*dropped += __atomic_load_n(&rings[cpu].dropped, __ATOMIC_RELAXED);
+		*dropped = __atomic_load_n(&trace_total_dropped, __ATOMIC_RELAXED);
 	}
 	if (events != nullptr)
 		*events = __atomic_load_n(&trace_event_count, __ATOMIC_RELAXED);
