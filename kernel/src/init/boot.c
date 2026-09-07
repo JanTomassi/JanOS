@@ -35,6 +35,10 @@
 #include <kernel/ipc.h>
 #include <kernel/process/process_service.h>
 #include <kernel/scheduler.h>
+#include <kernel/trace.h>
+#include <kernel/lockdep.h>
+#include <kernel/waitdep.h>
+#include <kernel/stack_protector.h>
 #include <string.h>
 
 extern void idt_init(void);
@@ -316,6 +320,10 @@ static void kernel_initialize(struct kernel_init_context *init)
 void kernel_boot(unsigned int magic, unsigned long mbi_addr,
 	              kernel_boot_test_fn boot_test)
 {
+	stack_protector_init();
+	trace_init();
+	lockdep_init();
+	waitdep_init();
 	struct kernel_init_context init = {
 		.magic = magic,
 		.mbi_addr = mbi_addr,

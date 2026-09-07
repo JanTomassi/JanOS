@@ -19,6 +19,7 @@ void *process_stack_base(const struct process_stack *stack);
 void *process_stack_top(const struct process_stack *stack);
 size_t process_stack_size(const struct process_stack *stack);
 bool process_stack_is_user(const struct process_stack *stack);
+bool process_stack_check(const struct process_stack *stack);
 
 /* Reserve the conventional downward-growing argv area in a user stack. */
 bool process_user_stack_layout(struct process_stack *stack, int argc,

@@ -5,3 +5,5 @@ option('kernel_tests', type: 'boolean', value: true, description: 'Build the ded
 option('qemu_disk', type: 'string', value: '', description: 'Optional raw disk for run targets')
 option('qemu_sata_disk1', type: 'string', value: '', description: 'Optional first SATA disk')
 option('qemu_sata_disk2', type: 'string', value: '', description: 'Optional second SATA disk')
+option('debug_stack', type: 'boolean', value: false,
+  description: 'Enable the integrated kernel debugging stack')

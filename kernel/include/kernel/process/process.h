@@ -6,6 +6,7 @@
 #include <list.h>
 #include <kernel/phy_mem.h>
 #include <arch/i386/context.h>
+#include <kernel/trace.h>
 #include <janos/process.h>
 #include <janos/resource.h>
 #include <janos/syscall.h>
@@ -33,6 +34,9 @@ struct process_ipc_wait {
 	uint32_t user_buffer;
 	uint32_t deadline;
 	uint32_t endpoint;
+	uint32_t request_id;
+	uint32_t wait_kind;
+	struct trace_context trace;
 	struct janos_ipc_message message;
 	uint32_t result;
 };
@@ -53,6 +57,8 @@ bool process_initial_context(const struct process *process,
 [[noreturn]] void process_exit_current(int status);
 
 process_pid_t process_pid(const struct process *process);
+struct trace_context process_trace_context(const struct process *process);
+void process_set_trace_context(struct process *process, struct trace_context context);
 struct process *process_parent(const struct process *process);
 struct address_space *process_address_space(const struct process *process);
 const fatptr_t *process_page_directory(const struct process *process);
@@ -109,7 +115,13 @@ bool process_ipc_wait_active(const struct process *);
 uint32_t process_ipc_wait_deadline(const struct process *);
 uintptr_t process_ipc_wait_reply_buffer(const struct process *);
 bool process_ipc_wait_set_message(struct process *, uint32_t endpoint,
-                                  const struct janos_ipc_message *message);
+                                   const struct janos_ipc_message *message);
+bool process_ipc_wait_set_debug(struct process *, uint32_t endpoint,
+                                uint32_t request_id, uint32_t wait_kind,
+                                struct trace_context context);
+bool process_ipc_wait_get_debug(const struct process *, uint32_t *endpoint,
+                                uint32_t *request_id, uint32_t *wait_kind,
+                                struct trace_context *context);
 bool process_ipc_wait_get_message(const struct process *, uint32_t *endpoint,
                                   struct janos_ipc_message *message);
 bool process_ipc_wait_complete(struct process *, int32_t result,

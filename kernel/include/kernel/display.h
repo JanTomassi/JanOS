@@ -3,6 +3,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifdef __is_kernel
+void crash_dump_panic(const char *file, uint32_t line, const char *function);
+#else
+void crash_dump_panic(const char *file, uint32_t line, const char *function)
+	__attribute__((weak));
+#endif
+
 typedef struct {
 	uint32_t width;
 	uint32_t height;
@@ -37,6 +44,8 @@ typedef struct {
 	}
 #define panic(...)                                                                                      \
 	{                                                                                               \
+		if (crash_dump_panic != nullptr)                                                       \
+			crash_dump_panic(__FILE__, __LINE__, __func__);                                   \
 		kprintf("***KERNEL PANIC*** in %s:%d in function: %s\n", __FILE__, __LINE__, __func__); \
 		kprintf(__VA_ARGS__);                                                                   \
 		abort();                                                                                \
