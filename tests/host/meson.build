@@ -99,6 +99,7 @@ memblock_test = executable(
   'memblock-test',
   'memblock_test.c',
   '../../kernel/src/mm/memblock.c',
+  '../../kernel/src/core/crash_dump.c',
   native: true,
   include_directories: [kernel_inc, libc_inc, sdk_inc, include_directories('.')],
   c_args: ['-Wall', '-Wextra', '-Werror', '-D__is_kernel', '-ffunction-sections'],
@@ -174,6 +175,13 @@ test(
 
 python_host = find_program('python3', 'python', native: true, required: false)
 if python_host.found()
+  trace_decode_test = files('trace_decode_test.py')
+  test(
+    'trace-decode',
+    python_host,
+    args: [trace_decode_test],
+    suite: 'host',
+  )
   test(
     'qemu-harness',
     python_host,

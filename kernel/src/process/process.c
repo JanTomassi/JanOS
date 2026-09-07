@@ -13,6 +13,8 @@
 #include <arch/i386/smp.h>
 #include <kernel/scheduler.h>
 #include <kernel/ipc.h>
+#include <kernel/trace.h>
+#include <kernel/waitdep.h>
 #include <kernel/syscall.h>
 #include <kernel/framebuffer_boot.h>
 #include <string.h>
@@ -44,6 +46,7 @@ struct process {
 	uint64_t cpu_ticks;
 	uint64_t syscall_calls;
 	uint64_t ipc_calls;
+	struct trace_context trace_context;
 	char name[JANOS_PROCESS_NAME_SIZE];
 	struct process_ipc_wait ipc_wait;
 };
@@ -149,6 +152,9 @@ struct process *process_create(struct process *parent)
 	if (parent != nullptr)
 		list_add(&process->sibling, &parent->children);
 	process_lock_release(process_flags);
+	trace_emit(TRACE_PROCESS_CREATE, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		process->pid, parent == nullptr ? 0 : process_pid(parent),
+		address_space_id(process->space), 0, 0, 0);
 	return process;
 
 fail:
@@ -240,6 +246,9 @@ bool process_start(struct process *process, uintptr_t entry, int argc,
 		process_lock_release(process_flags);
 		return false;
 	}
+	trace_emit(TRACE_PROCESS_START, TRACE_FLAG_NONE, process_trace_context(process),
+		process_pid(process), (uint32_t)entry, (uint32_t)(uintptr_t)user_stack_pointer,
+		process->owner_cpu, 0, 0);
 	if (!start_running)
 		scheduler_process_ready(process);
 	return true;
@@ -262,6 +271,7 @@ static void process_release(struct process *process)
 	process_service_process_exiting(process);
 	framebuffer_capability_revoke_process(process);
 	ipc_process_cleanup(process);
+	waitdep_remove_process(process_pid(process));
 	process_stack_destroy(process->user_stack);
 	process_stack_destroy(process->kernel_stack);
 	address_space_destroy(process->space);
@@ -293,6 +303,17 @@ void process_destroy(struct process *process)
 process_pid_t process_pid(const struct process *process)
 {
 	return process == nullptr ? 0 : process->pid;
+}
+
+struct trace_context process_trace_context(const struct process *process)
+{
+	return process == nullptr ? (struct trace_context){ 0 } : process->trace_context;
+}
+
+void process_set_trace_context(struct process *process, struct trace_context context)
+{
+	if (process != nullptr)
+		process->trace_context = context;
 }
 
 struct process *process_parent(const struct process *process)
@@ -364,8 +385,13 @@ bool process_set_state(struct process *process, enum process_state state)
 		process_lock_release(process_flags);
 		return false;
 	}
+	enum process_state old_state = process->state;
+	process_pid_t pid = process->pid;
 	process->state = state;
 	process_lock_release(process_flags);
+	if (old_state != state)
+		trace_emit(TRACE_PROCESS_STATE, TRACE_FLAG_NONE, process_trace_context(process),
+			pid, (uint32_t)old_state, (uint32_t)state, 0, 0, 0);
 	return true;
 }
 
@@ -453,6 +479,8 @@ void process_exit(struct process *process, int status)
 	process->status = status;
 	process->state = PROCESS_ZOMBIE;
 	process_lock_release(process_flags);
+	trace_emit(TRACE_THREAD_EXIT, TRACE_FLAG_NONE, process_trace_context(process),
+		process_pid(process), (uint32_t)status, smp_current_cpu_index(), 0, 0, 0);
 	process_service_process_exiting(process);
 	(void)framebuffer_console_release(process);
 	framebuffer_capability_revoke_process(process);
@@ -490,10 +518,13 @@ void process_exit(struct process *process, int status)
 	}
 	cpu->current_process = nullptr;
 	process_lock_release(process_flags);
+	trace_emit(TRACE_THREAD_EXIT, TRACE_FLAG_NONE, process_trace_context(process),
+		process_pid(process), (uint32_t)status, smp_current_cpu_index(), 0, 0, 0);
 	process_service_process_exiting(process);
 	(void)framebuffer_console_release(process);
 	framebuffer_capability_revoke_process(process);
 	ipc_process_cleanup(process);
+	waitdep_remove_process(process_pid(process));
 
 	const fatptr_t *kernel_page_directory = vmm_kernel_page_directory();
 	uint8_t cpu_index = smp_current_cpu_index();
@@ -719,22 +750,41 @@ int32_t process_wait_child(struct process *parent, process_pid_t pid,
 
 bool process_block(struct process *process, struct wait_queue *queue)
 {
-	if (process == nullptr || queue == nullptr || process->waiting_on != nullptr)
+	if (process == nullptr || queue == nullptr)
 		return false;
-	if (!process_set_state(process, PROCESS_BLOCKED))
+	uint32_t process_flags = process_lock_acquire();
+	if (process->waiting_on != nullptr || process->state == PROCESS_DEAD ||
+	    process->state == PROCESS_ZOMBIE) {
+		process_lock_release(process_flags);
 		return false;
+	}
+	process->state = PROCESS_BLOCKED;
 	process->waiting_on = queue;
 	list_add(&process->wait_link, &queue->waiters);
+	process_lock_release(process_flags);
+	trace_emit(TRACE_THREAD_BLOCK, TRACE_FLAG_NONE, process_trace_context(process),
+		process_pid(process), (uint32_t)(uintptr_t)queue, 0, 0, 0, 0);
 	return true;
 }
 
 bool process_wake(struct process *process, struct wait_queue *queue)
 {
-	if (process == nullptr || process->waiting_on != queue)
+	if (process == nullptr || queue == nullptr)
 		return false;
+	uint32_t process_flags = process_lock_acquire();
+	if (process->waiting_on != queue) {
+		process_lock_release(process_flags);
+		return false;
+	}
 	list_rm(&process->wait_link);
 	process->waiting_on = nullptr;
-	bool result = process_set_state(process, PROCESS_READY);
+	bool result = process->state != PROCESS_DEAD && process->state != PROCESS_ZOMBIE;
+	if (result)
+		process->state = PROCESS_READY;
+	process_lock_release(process_flags);
+	if (result)
+		trace_emit(TRACE_THREAD_WAKE, TRACE_FLAG_NONE, process_trace_context(process),
+			process_pid(process), smp_current_cpu_index(), 0, 0, 0, 0);
 	if (result)
 		scheduler_process_ready(process);
 	return result;
@@ -742,18 +792,23 @@ bool process_wake(struct process *process, struct wait_queue *queue)
 
 bool process_wait_detach(struct process *process, struct wait_queue *queue)
 {
-	if (process == nullptr || process->waiting_on != queue)
+	if (process == nullptr || queue == nullptr)
 		return false;
+	uint32_t process_flags = process_lock_acquire();
+	if (process->waiting_on != queue) {
+		process_lock_release(process_flags);
+		return false;
+	}
 	list_rm(&process->wait_link);
 	process->waiting_on = nullptr;
+	process_lock_release(process_flags);
 	return true;
 }
 
 bool process_wait_requeue(struct process *process, struct wait_queue *from,
                           struct wait_queue *to)
 {
-	if (process == nullptr || from == nullptr || to == nullptr ||
-	    process->waiting_on != from || process_get_state(process) != PROCESS_BLOCKED)
+	if (process == nullptr || from == nullptr || to == nullptr)
 		return false;
 	uint32_t process_flags = process_lock_acquire();
 	if (process->waiting_on != from || process->state != PROCESS_BLOCKED) {
@@ -827,6 +882,46 @@ bool process_ipc_wait_set_message(struct process *process, uint32_t endpoint,
 	}
 	process->ipc_wait.endpoint = endpoint;
 	process->ipc_wait.message = *message;
+	process_lock_release(process_flags);
+	return true;
+}
+
+bool process_ipc_wait_set_debug(struct process *process, uint32_t endpoint,
+	uint32_t request_id, uint32_t wait_kind, struct trace_context context)
+{
+	if (process == nullptr)
+		return false;
+	uint32_t process_flags = process_lock_acquire();
+	if (!process->ipc_wait.active) {
+		process_lock_release(process_flags);
+		return false;
+	}
+	process->ipc_wait.endpoint = endpoint;
+	process->ipc_wait.request_id = request_id;
+	process->ipc_wait.wait_kind = wait_kind;
+	process->ipc_wait.trace = context;
+	process_lock_release(process_flags);
+	return true;
+}
+
+bool process_ipc_wait_get_debug(const struct process *process, uint32_t *endpoint,
+	uint32_t *request_id, uint32_t *wait_kind, struct trace_context *context)
+{
+	if (process == nullptr)
+		return false;
+	uint32_t process_flags = process_lock_acquire();
+	if (!process->ipc_wait.active) {
+		process_lock_release(process_flags);
+		return false;
+	}
+	if (endpoint != nullptr)
+		*endpoint = process->ipc_wait.endpoint;
+	if (request_id != nullptr)
+		*request_id = process->ipc_wait.request_id;
+	if (wait_kind != nullptr)
+		*wait_kind = process->ipc_wait.wait_kind;
+	if (context != nullptr)
+		*context = process->ipc_wait.trace;
 	process_lock_release(process_flags);
 	return true;
 }

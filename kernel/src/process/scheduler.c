@@ -7,6 +7,10 @@
 #include <arch/i386/context.h>
 #include <arch/i386/smp.h>
 #include <kernel/vir_mem.h>
+#include <kernel/trace.h>
+#include <kernel/crash_dump.h>
+#include <kernel/display.h>
+#include <kernel/timer.h>
 #include <list.h>
 #include <kernel/ipc.h>
 
@@ -26,6 +30,17 @@ static uint32_t ticks[SCHEDULER_CPU_LIMIT];
 static bool reschedule_pending[SCHEDULER_CPU_LIMIT];
 static struct scheduler_stats scheduler_stats;
 static uint8_t placement_cursor;
+static uint32_t scheduler_tick_markers;
+
+static void scheduler_record_tick(void)
+{
+	__atomic_add_fetch(&GLOBAL_TICK, (size_t)1, __ATOMIC_RELAXED);
+	uint32_t marker = __atomic_add_fetch(&scheduler_tick_markers, 1,
+		__ATOMIC_RELAXED);
+	if (marker <= 4)
+		kprintf("[timer] scheduler tick marker=%u global=%u cpu=%u\n", marker,
+			(unsigned)timer_current_tick(), (unsigned)smp_current_cpu_index());
+}
 
 static void runqueue_enqueue(struct list_head *entry, struct list_head *queue)
 {
@@ -242,8 +257,11 @@ void scheduler_process_ready(struct process *process)
 			runqueue_enqueue_locked(process, cpu);
 	}
 	spin_unlock_irqrestore(&scheduler_lock, flags);
-	if (cpu < SCHEDULER_CPU_LIMIT)
+	if (cpu < SCHEDULER_CPU_LIMIT) {
+		trace_emit(TRACE_THREAD_RUN, TRACE_FLAG_NONE, process_trace_context(process),
+			process_pid(process), cpu, 0, 0, 0, 0);
 		smp_send_scheduler_ipi(cpu);
+	}
 }
 
 static struct process *runqueue_dequeue_locked(uint8_t cpu)
@@ -300,7 +318,7 @@ static bool save_user_frame(struct process *process,
 	return true;
 }
 
-static void schedule(struct i386_trap_frame *frame, bool rotate)
+static void schedule(struct i386_trap_frame *frame, uint32_t reason)
 {
 	struct cpu_info *cpu = smp_current_cpu();
 	if (cpu == nullptr)
@@ -310,11 +328,22 @@ static void schedule(struct i386_trap_frame *frame, bool rotate)
 		index = 0;
 	uint32_t flags = spin_lock_irqsave(&scheduler_lock);
 	struct process *current = cpu->current_process;
+	process_pid_t old_pid = process_pid(current);
+	enum process_state old_state = process_get_state(current);
+	if (current != nullptr && !process_stack_check(process_kernel_stack(current))) {
+		trace_emit(TRACE_GUARD_FAULT, TRACE_FLAG_ERROR,
+			process_trace_context(current), 1, old_pid,
+			(uint32_t)(uintptr_t)process_kernel_stack(current), 0, 0, 0);
+		crash_dump_stack_failure((uintptr_t)__builtin_return_address(0));
+		panic("Kernel stack canary corrupted for pid=%u\n", old_pid);
+	}
 	uint8_t wake_cpu = PROCESS_CPU_UNASSIGNED;
 	if (current != nullptr && process_get_state(current) == PROCESS_RUNNING &&
 		frame != nullptr && (frame->cs & 3u) == 3u) {
 		save_user_frame(current, frame, false);
-		if (rotate && process_get_state(current) == PROCESS_RUNNING) {
+		if ((reason == TRACE_SCHED_SWITCH_QUANTUM ||
+			reason == TRACE_SCHED_SWITCH_YIELD) &&
+			process_get_state(current) == PROCESS_RUNNING) {
 			if (process_set_state(current, PROCESS_READY)) {
 				uint8_t affinity = process_cpu_affinity(current);
 				wake_cpu = affinity == PROCESS_CPU_UNASSIGNED ? index : affinity;
@@ -364,6 +393,8 @@ static void schedule(struct i386_trap_frame *frame, bool rotate)
 		(void)i386_tss_set_current_kernel_stack((uintptr_t)cpu->stack_top);
 		enter_idle = frame != nullptr && (frame->cs & 3u) == 3u;
 	}
+	process_pid_t new_pid = process_pid(next);
+	enum process_state new_state = process_get_state(next);
 	uint32_t stats_flags = spin_lock_irqsave(&scheduler_stats_lock);
 	if (current != next)
 		++scheduler_stats.context_switches;
@@ -371,6 +402,22 @@ static void schedule(struct i386_trap_frame *frame, bool rotate)
 	spin_unlock_irqrestore(&scheduler_lock, flags);
 	if (wake_cpu < SCHEDULER_CPU_LIMIT && wake_cpu != index)
 		smp_send_scheduler_ipi(wake_cpu);
+	struct trace_context switch_context = next == nullptr ?
+		process_trace_context(current) : process_trace_context(next);
+	if (old_pid != new_pid)
+		trace_emit(TRACE_CONTEXT_SWITCH, TRACE_FLAG_NONE, switch_context,
+			old_pid, new_pid, index, reason, (uint32_t)old_state,
+			(uint32_t)new_state);
+	if (reason == TRACE_SCHED_SWITCH_QUANTUM && current != nullptr)
+		trace_emit(TRACE_THREAD_PREEMPT, TRACE_FLAG_NONE,
+			process_trace_context(current), old_pid, index, SCHEDULER_QUANTUM,
+			0, 0, 0);
+	if (reason == TRACE_SCHED_SWITCH_YIELD && current != nullptr)
+		trace_emit(TRACE_THREAD_YIELD, TRACE_FLAG_NONE,
+			process_trace_context(current), old_pid, index, 0, 0, 0, 0);
+	if (current == nullptr && next != nullptr)
+		trace_emit(TRACE_IDLE_EXIT, TRACE_FLAG_NONE, switch_context,
+			index, new_pid, 0, 0, 0, 0);
 	if (enter_direct)
 		i386_context_enter_user_on_stack(&next_context, enter_stack_top);
 	if (enter_idle)
@@ -381,6 +428,7 @@ void scheduler_tick(struct i386_trap_frame *frame)
 {
 	if (!initialized)
 		return;
+	scheduler_record_tick();
 	struct cpu_info *accounting_cpu = smp_current_cpu();
 	struct process *accounting_process = accounting_cpu == nullptr ? nullptr :
 		accounting_cpu->current_process;
@@ -396,23 +444,27 @@ void scheduler_tick(struct i386_trap_frame *frame)
 	/* A timer interrupt is also the local wakeup path when the CPU was idle. */
 	struct cpu_info *current_cpu = smp_current_cpu();
 	if (current_cpu != nullptr && current_cpu->current_process == nullptr) {
-		schedule(frame, false);
+		schedule(frame, TRACE_SCHED_SWITCH_IDLE);
 		return;
 	}
 	uint8_t cpu = smp_current_cpu_index();
 	if (cpu >= SCHEDULER_CPU_LIMIT)
 		cpu = 0;
+	trace_emit(TRACE_SCHEDULE_POINT, TRACE_FLAG_NONE,
+		process_trace_context(accounting_process), cpu, ticks[cpu],
+		accounting_process == nullptr ? 0 : process_pid(accounting_process),
+		reschedule_pending[cpu] ? 1 : 0, timer_current_tick(), 0);
 	bool user_frame = frame != nullptr && (frame->cs & 3u) == 3u;
 	if (reschedule_pending[cpu] && user_frame) {
 		reschedule_pending[cpu] = false;
-		schedule(frame, true);
+		schedule(frame, TRACE_SCHED_SWITCH_QUANTUM);
 		return;
 	}
 	if (++ticks[cpu] >= SCHEDULER_QUANTUM) {
 		ticks[cpu] = 0;
 		/* Never change address space or current_process under a kernel frame. */
 		if (user_frame)
-			schedule(frame, true);
+			schedule(frame, TRACE_SCHED_SWITCH_QUANTUM);
 		else
 			reschedule_pending[cpu] = true;
 	}
@@ -441,15 +493,22 @@ void scheduler_ipi(struct i386_trap_frame *frame)
 	struct cpu_info *current_cpu = smp_current_cpu();
 	if (current_cpu == nullptr)
 		return;
+	trace_emit(TRACE_IPI_RECEIVE, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		cpu, cpu, 49, TRACE_SCHED_SWITCH_IPI,
+		current_cpu->current_process == nullptr ? 0 :
+			process_pid(current_cpu->current_process), 0);
 	if (current_cpu->current_process == nullptr) {
 		reschedule_pending[cpu] = false;
-		schedule(frame, false);
+		schedule(frame, TRACE_SCHED_SWITCH_IPI);
 		return;
 	}
 	reschedule_pending[cpu] = true;
 }
 
-void scheduler_yield(struct i386_trap_frame *frame) { schedule(frame, true); }
+void scheduler_yield(struct i386_trap_frame *frame)
+{
+	schedule(frame, TRACE_SCHED_SWITCH_YIELD);
+}
 
 bool scheduler_block_current(struct wait_queue *queue, struct i386_trap_frame *frame)
 {
@@ -479,7 +538,7 @@ bool scheduler_block_current(struct wait_queue *queue, struct i386_trap_frame *f
 		spin_unlock_irqrestore(&scheduler_lock, flags);
 		return false;
 	}
-	schedule(frame, false);
+	schedule(frame, TRACE_SCHED_SWITCH_BLOCK);
 	return true;
 }
 
@@ -569,6 +628,8 @@ void scheduler_get_stats(struct scheduler_stats *stats)
 
 [[noreturn]] void scheduler_idle(void)
 {
+	trace_emit(TRACE_IDLE_ENTER, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		smp_current_cpu_index(), 0, 0, 0, 0, 0);
 	for (;;)
 		__asm__ volatile("sti; hlt" ::: "memory", "cc");
 }

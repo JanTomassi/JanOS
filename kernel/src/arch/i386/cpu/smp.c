@@ -10,6 +10,8 @@
 #include <kernel/vir_mem.h>
 #include <kernel/interrupt.h>
 #include <kernel/scheduler.h>
+#include <kernel/trace.h>
+#include <kernel/lockdep.h>
 #include <arch/i386/control_register.h>
 #include <string.h>
 #include <stddef.h>
@@ -436,6 +438,9 @@ void smp_init(struct multiboot_tag *acpi_tag)
 	for (size_t i = 0; i < cpu_count; i++) {
 		if (cpus[i].apic_id == lapic_get_id()) {
 			__atomic_store_n(&cpus[i].online, true, __ATOMIC_RELEASE);
+			trace_mark_smp_ready();
+			lockdep_mark_smp_ready();
+			trace_cpu_online((uint8_t)i, cpus[i].apic_id);
 			spin_lock(&report_lock);
 			kprintf("I am cpu %u :)\n", i);
 			spin_unlock(&report_lock);
@@ -532,6 +537,7 @@ void ap_main(void)
 		spin_lock(&cpu_lock);
 		__atomic_store_n(&cpus[idx].online, true, __ATOMIC_RELEASE);
 		spin_unlock(&cpu_lock);
+		trace_cpu_online((uint8_t)idx, apic_id);
 		spin_lock(&report_lock);
 		kprintf("I am cpu %u :)\n", idx);
 		spin_unlock(&report_lock);
@@ -548,6 +554,8 @@ void smp_send_scheduler_ipi(uint8_t cpu)
 	/* An idle target has no timer-driven user frame to reschedule from. */
 	if (cpu == smp_current_cpu_index() && cpus[cpu].current_process != nullptr)
 		return;
+	trace_emit(TRACE_IPI_SEND, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		smp_current_cpu_index(), cpu, 49, TRACE_SCHED_SWITCH_IPI, 0, 0);
 	lapic_send_ipi(cpus[cpu].apic_id, 49, 0);
 }
 

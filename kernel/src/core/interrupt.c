@@ -1,7 +1,9 @@
 #include <kernel/interrupt.h>
 
 #include <kernel/display.h>
+#include <kernel/crash_dump.h>
 #include <kernel/process/process.h>
+#include <kernel/trace.h>
 #include <kernel/vir_mem.h>
 
 #include <arch/i386/ioapic.h>
@@ -27,6 +29,7 @@ static void halt_after_user_fault(struct i386_trap_frame *frame)
 		for (;;)
 			__asm__ volatile("hlt");
 	}
+	crash_dump_capture_exception(frame);
 	panic("Unhandled exception %u: EIP=%x CS=%x error=%x\n",
 		frame->vector, frame->eip, frame->cs, frame->error_code);
 }
@@ -35,8 +38,17 @@ void exception_dispatch(struct i386_trap_frame *frame)
 {
 	if (frame == nullptr)
 		panic("Exception entry supplied a null frame\n");
+	if (frame->vector == INTN_PAGE_FAULT) {
+		uint32_t cr2;
+		__asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+		trace_emit(TRACE_PAGE_FAULT, (frame->cs & 3u) == 0u ?
+			TRACE_FLAG_ERROR : TRACE_FLAG_NONE, (struct trace_context){ 0 },
+			cr2, frame->error_code, frame->eip, frame->cs,
+			frame->vector, 0);
+	}
 
 	if (frame->vector == INTN_PAGE_FAULT && (frame->cs & 3u) == 0u) {
+		crash_dump_capture_exception(frame);
 		uint32_t cr2;
 		__asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
 		panic("Kernel page fault: CR2=%x error=%x EIP=%x CS=%x\n",

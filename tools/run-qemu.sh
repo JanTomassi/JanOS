@@ -9,7 +9,7 @@ disk2=${5:-}
 
 debug_args=
 case "$mode" in
-debug|debug-sata) debug_args='-s -S' ;;
+debug|debug-sata) debug_args='-s -S -debugcon file:janos-trace.bin -global isa-debugcon.iobase=0xe9' ;;
 esac
 
 case "$mode" in

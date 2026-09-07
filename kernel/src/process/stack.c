@@ -2,6 +2,7 @@
 
 #include <kernel/allocator.h>
 #include <kernel/process/address_space.h>
+#include <kernel/trace.h>
 #include <kernel/vir_mem.h>
 #include <string.h>
 
@@ -10,7 +11,10 @@ struct process_stack {
 	size_t size;
 	bool user;
 	struct address_space *space;
+	uint32_t canary;
 };
+
+#define PROCESS_STACK_CANARY 0xf3a5c69bu
 
 static allocator_t allocator;
 static bool allocator_ready;
@@ -43,12 +47,16 @@ static struct process_stack *stack_alloc(size_t size, bool user,
 	struct process_stack *stack = alloc_object(sizeof(*stack));
 	if (stack == nullptr)
 		return nullptr;
-	*stack = (struct process_stack){ .size = size, .user = user, .space = space };
+	*stack = (struct process_stack){
+		.size = size, .user = user, .space = space,
+		.canary = PROCESS_STACK_CANARY,
+	};
 	if (!user) {
 		fatptr_t memory = allocator.alloc(size);
 		if (memory.ptr == nullptr)
 			goto fail_stack;
 		stack->base = memory.ptr;
+		*(uint32_t *)stack->base = stack->canary;
 		return stack;
 	}
 
@@ -56,9 +64,14 @@ static struct process_stack *stack_alloc(size_t size, bool user,
 	                          VMM_ENTRY_READ_WRITE_BIT | VMM_ENTRY_USER_SUPER_BIT,
 	                          &stack->base))
 		goto fail_stack;
+	if (!address_space_copy_to(space, (uintptr_t)stack->base,
+		&stack->canary, sizeof(stack->canary)))
+		goto fail_stack;
 	return stack;
 
 fail_stack:
+	if (stack->user && stack->base != nullptr)
+		address_space_unmap(stack->space, stack->base);
 	free_object(stack, sizeof(*stack));
 	return nullptr;
 }
@@ -106,6 +119,21 @@ bool process_stack_is_user(const struct process_stack *stack)
 	return stack != nullptr && stack->user;
 }
 
+bool process_stack_check(const struct process_stack *stack)
+{
+	if (stack == nullptr || stack->base == nullptr)
+		return true;
+	uint32_t canary = 0;
+	if (stack->user) {
+		if (!address_space_copy_from(stack->space, &canary,
+			(uintptr_t)stack->base, sizeof(canary)))
+			return false;
+	} else {
+		canary = *(const uint32_t *)stack->base;
+	}
+	return canary == stack->canary;
+}
+
 bool process_user_stack_layout(struct process_stack *stack, int argc,
                                const char *const argv[], void **user_sp)
 {
@@ -124,14 +152,15 @@ bool process_user_stack_layout(struct process_stack *stack, int argc,
 	uintptr_t addresses[argc > 0 ? argc : 1];
 	for (int i = argc - 1; i >= 0; --i) {
 		size_t length = strlen(argv[i]) + 1;
-		if (cursor < (uintptr_t)stack->base + length)
+		if (cursor < (uintptr_t)stack->base + sizeof(stack->canary) + length)
 			goto fail;
 		cursor = (cursor - length) & ~(uintptr_t)(sizeof(uintptr_t) - 1);
 		memcpy((void *)cursor, argv[i], length);
 		addresses[i] = cursor;
 	}
 	cursor &= ~(uintptr_t)(sizeof(uintptr_t) - 1);
-	if (cursor < (uintptr_t)stack->base + (size_t)(argc + 2) * sizeof(uintptr_t))
+	if (cursor < (uintptr_t)stack->base + sizeof(stack->canary) +
+		(size_t)(argc + 2) * sizeof(uintptr_t))
 		goto fail;
 	cursor -= (size_t)(argc + 2) * sizeof(uintptr_t);
 	uintptr_t *vector = (uintptr_t *)cursor;

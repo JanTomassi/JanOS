@@ -9,6 +9,7 @@
 #include <kernel/process/process.h>
 #include <kernel/scheduler.h>
 #include <kernel/syscall.h>
+#include <kernel/allocator.h>
 #include <kernel/phy_mem.h>
 #include <kernel/vir_mem.h>
 #include <arch/i386/context.h>
@@ -274,6 +275,57 @@ static bool run_memory_self_test(void)
 	return valid;
 }
 
+#define SLAB_LIST_SELF_TEST_OBJECTS 2048u
+static fatptr_t slab_list_self_test_objects[SLAB_LIST_SELF_TEST_OBJECTS];
+static bool slab_list_self_test_freed[SLAB_LIST_SELF_TEST_OBJECTS];
+
+static bool run_slab_list_self_test(void)
+{
+	slab_cache_t *cache = slab_create("slab-list-test", sizeof(uint32_t),
+		_Alignof(uint32_t), nullptr, nullptr);
+	if (cache == nullptr)
+		return false;
+
+	memset(slab_list_self_test_objects, 0, sizeof(slab_list_self_test_objects));
+	memset(slab_list_self_test_freed, 0, sizeof(slab_list_self_test_freed));
+	size_t allocated = 0;
+	bool valid = true;
+	for (; allocated < SLAB_LIST_SELF_TEST_OBJECTS; ++allocated) {
+		slab_list_self_test_objects[allocated] = slab_alloc_obj(cache);
+		if (slab_list_self_test_objects[allocated].ptr == nullptr) {
+			valid = false;
+			break;
+		}
+	}
+
+	if (valid) {
+		valid = slab_free_obj(cache, slab_list_self_test_objects[0]);
+		slab_list_self_test_freed[0] = valid;
+	}
+	if (valid) {
+		fatptr_t replacement = slab_alloc_obj(cache);
+		if (replacement.ptr == nullptr) {
+			valid = false;
+		} else if (!slab_free_obj(cache, replacement)) {
+			valid = false;
+		}
+	}
+	for (size_t i = 1; i < allocated; ++i) {
+		if (slab_list_self_test_freed[i])
+			continue;
+		if (!slab_free_obj(cache, slab_list_self_test_objects[i]))
+			valid = false;
+		slab_list_self_test_freed[i] = true;
+	}
+	for (size_t i = 0; i < allocated; ++i) {
+		if (slab_list_self_test_freed[i])
+			continue;
+		(void)slab_free_obj(cache, slab_list_self_test_objects[i]);
+	}
+	slab_destroy(cache);
+	return valid;
+}
+
 static bool run_process_self_test(void)
 {
 	struct process *parent = process_create(nullptr);
@@ -424,6 +476,10 @@ static void run_kernel_self_tests(void)
 	bool memory_ok = run_memory_self_test();
 	kernel_test_marker("MEMORY", memory_ok);
 	if (!memory_ok)
+		kernel_test_finish(1);
+	bool slab_ok = run_slab_list_self_test();
+	kernel_test_marker("SLAB", slab_ok);
+	if (!slab_ok)
 		kernel_test_finish(1);
 	bool syscall_ok = run_syscall_self_test();
 	kernel_test_marker("SYSCALL", syscall_ok);

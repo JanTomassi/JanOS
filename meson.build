@@ -35,6 +35,7 @@ target_cc = meson.get_compiler('c')
 cross_cc = find_program(meson.get_external_property('compiler'), native: true)
 libgcc_result = run_command(cross_cc, '-print-libgcc-file-name', check: true)
 libgcc = declare_dependency(link_args: [libgcc_result.stdout().strip()])
+debug_stack_args = get_option('debug_stack') ? ['-DJANOS_DEBUG_STACK', '-fstack-protector-strong'] : []
 nasm = find_program('nasm', native: true)
 sh = find_program('sh', native: true)
 sdk_inc = include_directories('sdk/include')

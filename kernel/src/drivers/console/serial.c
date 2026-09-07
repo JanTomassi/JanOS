@@ -7,6 +7,7 @@
 #include <arch/i386/port.h>
 
 #define PORT 0x3f8 // COM1
+#define TRACE_PORT 0xe9 // QEMU isa-debugcon diagnostic channel
 
 static void write_char(char c)
 {
@@ -48,6 +49,13 @@ display_t init_serial()
 	// If serial is not faulty set it in normal operation mode
 	// (not-loopback with IRQs enabled and OUT#1 and OUT#2 bits enabled)
 	outb(PORT + 4, 0x0F);
-
 	return (display_t){ .width = 0, .height = 0, .putc = write_char, .puts = serial_write_str };
+}
+
+void serial_write_raw(const uint8_t *buffer, size_t length)
+{
+	if (buffer == nullptr)
+		return;
+	for (size_t i = 0; i < length; ++i)
+		outb(TRACE_PORT, buffer[i]);
 }
