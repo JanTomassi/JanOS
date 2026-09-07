@@ -407,11 +407,16 @@ void mem_register_tag(mem_malloc_tag_t *tag)
 
 mem_malloc_tag_t *mem_coalesce_tag(mem_malloc_tag_t *tag)
 {
-	mem_malloc_tag_t *prev = list_entry(tag->list.prev, mem_malloc_tag_t, list);
-	mem_malloc_tag_t *next = list_entry(tag->list.next, mem_malloc_tag_t, list);
+	mem_malloc_tag_t *prev = tag->list.prev == &tags_list ? nullptr :
+		list_entry(tag->list.prev, mem_malloc_tag_t, list);
+	mem_malloc_tag_t *next = tag->list.next == &tags_list ? nullptr :
+		list_entry(tag->list.next, mem_malloc_tag_t, list);
 
-	bool coalesce_prev = prev->ptr + prev->size == tag->ptr && prev->vmm == tag->vmm;
-	bool coalesce_next = tag->ptr + tag->size == next->ptr && next->used == 0 && next->vmm == tag->vmm;
+	bool coalesce_prev = prev != nullptr &&
+		prev->ptr + prev->size == tag->ptr && prev->vmm == tag->vmm;
+	bool coalesce_next = next != nullptr &&
+		tag->ptr + tag->size == next->ptr && next->used == 0 &&
+		next->vmm == tag->vmm;
 
 	mem_malloc_tag_t *mem_to_free = tag;
 
@@ -436,6 +441,7 @@ mem_malloc_tag_t *mem_coalesce_tag(mem_malloc_tag_t *tag)
 continue_next:
 			it = next_it;
 		}
+		mem_unregister_tag(next);
 	}
 
 	if (coalesce_prev) {
@@ -460,7 +466,7 @@ continue_curr:
 		}
 	}
 
-	if (prev->used == 0) {
+	if (coalesce_prev && prev->used == 0) {
 		mem_unregister_tag(tag);
 		return prev;
 	} else {

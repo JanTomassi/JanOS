@@ -31,6 +31,7 @@ struct slab {
 	struct slab_object *free_list;
 	malloc_tag_t *tag;
 	struct list_head list;
+	struct list_head *list_owner;
 	struct slab_cache *cache;
 };
 
@@ -68,6 +69,42 @@ static struct slab phy_mem_link_slab = { 0 };
 static void slab_release_object(slab_cache_t *cache, struct slab *slab,
 	void *address);
 static void slab_return_obj(struct slab *slab, void *ptr);
+
+/* Keep slab membership explicit so released slabs cannot be moved via stale
+ * list links. */
+static void slab_list_add(struct slab *slab, struct list_head *head)
+{
+	if (slab == nullptr || head == nullptr)
+		return;
+	if (slab->list_owner != nullptr)
+		list_rm(&slab->list);
+	else
+		RESET_LIST_ITEM(&slab->list);
+	list_add(&slab->list, head);
+	slab->list_owner = head;
+}
+
+static void slab_list_move(struct slab *slab, struct list_head *head)
+{
+	if (slab == nullptr || head == nullptr || slab->list_owner == head)
+		return;
+	if (slab->list_owner != nullptr)
+		list_rm(&slab->list);
+	else
+		RESET_LIST_ITEM(&slab->list);
+	list_add(&slab->list, head);
+	slab->list_owner = head;
+}
+
+static void slab_list_remove(struct slab *slab)
+{
+	if (slab == nullptr)
+		return;
+	if (slab->list_owner != nullptr)
+		list_rm(&slab->list);
+	RESET_LIST_ITEM(&slab->list);
+	slab->list_owner = nullptr;
+}
 
 #ifdef JANOS_DEBUG_STACK
 #define SLAB_DEBUG_ALLOCATION_LIMIT 2048u
@@ -210,7 +247,8 @@ static bool slab_debug_quarantine_add(slab_cache_t *cache, struct slab *slab,
 	if (slab_debug_quarantine_count == SLAB_DEBUG_QUARANTINE_LIMIT) {
 		if (evicted != nullptr)
 			*evicted = slab_debug_quarantine[slab_debug_quarantine_head];
-		slab_debug_quarantine[slab_debug_quarantine_head].used = false;
+		slab_debug_quarantine[slab_debug_quarantine_head] =
+			(struct slab_debug_quarantine_entry){ 0 };
 		slab_debug_quarantine_head =
 			(slab_debug_quarantine_head + 1) % SLAB_DEBUG_QUARANTINE_LIMIT;
 		--slab_debug_quarantine_count;
@@ -251,7 +289,8 @@ static void slab_debug_quarantine_remove_slab(struct slab *slab)
 		}
 		size_t last = (slab_debug_quarantine_head +
 			slab_debug_quarantine_count - 1) % SLAB_DEBUG_QUARANTINE_LIMIT;
-		slab_debug_quarantine[last].used = false;
+		slab_debug_quarantine[last] =
+			(struct slab_debug_quarantine_entry){ 0 };
 		--slab_debug_quarantine_count;
 	}
 }
@@ -386,6 +425,7 @@ static struct slab *slab_new_slab(slab_cache_t *cache)
 	slab->in_use = 0;
 	slab->capacity = cache->objs_per_slab;
 	slab->cache = cache;
+	slab->list_owner = nullptr;
 	RESET_LIST_ITEM(&slab->list);
 
 	slab->free_list = nullptr;
@@ -398,7 +438,7 @@ static struct slab *slab_new_slab(slab_cache_t *cache)
 	}
 
 	cache->free_objs += cache->objs_per_slab;
-	list_add(&slab->list, &cache->empty);
+	slab_list_add(slab, &cache->empty);
 	return slab;
 }
 
@@ -407,36 +447,46 @@ static void slab_release_slab(struct slab *slab)
 	if (slab == nullptr)
 		return;
 
-	if (slab->tag == nullptr)
+	if (slab->tag == nullptr) {
+		slab_list_remove(slab);
 		return;
+	}
 
+	slab_list_remove(slab);
 #ifdef JANOS_DEBUG_STACK
 	slab_debug_quarantine_remove_slab(slab);
 #endif
-	if (slab->list.next != nullptr && slab->list.prev != nullptr)
-		list_rm(&slab->list);
-	slab_free_pages(slab->tag);
+	malloc_tag_t *tag = slab->tag;
+	slab->tag = nullptr;
+	slab->cache = nullptr;
+	slab->mem = nullptr;
+	slab->len = 0;
+	slab->in_use = 0;
+	slab->capacity = 0;
+	slab->free_list = nullptr;
+	slab_free_pages(tag);
 	mem_gpa_free((fatptr_t){ .ptr = slab, .len = sizeof(*slab) });
 }
 
 static void slab_release_object(slab_cache_t *cache, struct slab *slab,
 	void *address)
 {
-	if (cache == nullptr || slab == nullptr || address == nullptr)
+	if (cache == nullptr || slab == nullptr || address == nullptr ||
+		slab->cache != cache || slab->in_use == 0)
 		return;
 	slab_return_obj(slab, address);
 	++cache->free_objs;
 	if (slab->in_use == 0) {
-		list_mv(&slab->list, &cache->empty);
-		if (cache->release_empty && cache->free_objs - slab->capacity >=
-			cache->reserve_free) {
+		slab_list_move(slab, &cache->empty);
+		if (cache->release_empty && cache->free_objs >= slab->capacity &&
+			cache->free_objs - slab->capacity >= cache->reserve_free) {
 			cache->free_objs -= slab->capacity;
 			slab_release_slab(slab);
 		}
 		return;
 	}
-	if (list_is_first(&slab->list, &cache->full))
-		list_mv(&slab->list, &cache->partial);
+	if (slab->list_owner == &cache->full)
+		slab_list_move(slab, &cache->partial);
 }
 
 static struct slab *slab_find_for_ptr(slab_cache_t *cache, void *ptr)
@@ -515,9 +565,9 @@ static void *slab_take_cache_obj_no_grow(slab_cache_t *cache)
 		memset(obj, 0, cache->obj_size);
 
 	if (target->in_use == target->capacity)
-		list_mv(&target->list, &cache->full);
-	else if (list_is_first(&target->list, &cache->empty))
-		list_mv(&target->list, &cache->partial);
+		slab_list_move(target, &cache->full);
+	else if (target->list_owner == &cache->empty)
+		slab_list_move(target, &cache->partial);
 
 #ifdef JANOS_DEBUG_STACK
 	slab_debug_emit_alloc(cache, obj, cache->requested_size);
@@ -663,9 +713,9 @@ fatptr_t slab_alloc_obj(slab_cache_t *cache)
 		memset(obj, 0, cache->obj_size);
 
 	if (target->in_use == target->capacity)
-		list_mv(&target->list, &cache->full);
-	else if (list_is_first(&target->list, &cache->empty))
-		list_mv(&target->list, &cache->partial);
+		slab_list_move(target, &cache->full);
+	else if (target->list_owner == &cache->empty)
+		slab_list_move(target, &cache->partial);
 
 #ifdef JANOS_DEBUG_STACK
 	slab_debug_emit_alloc(cache, obj, cache->requested_size);
@@ -701,7 +751,8 @@ bool slab_free_obj(slab_cache_t *cache, fatptr_t obj)
 	}
 
 	const size_t offset = (size_t)((uint8_t *)obj.ptr - (uint8_t *)slab->mem);
-	if (offset % cache->obj_size != 0) {
+	if (offset % cache->obj_size != 0 ||
+		offset >= cache->obj_size * slab->capacity) {
 		mprint("slab: unaligned free (%x)\n", obj.ptr);
 #ifdef JANOS_DEBUG_STACK
 		trace_emit(TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
@@ -824,6 +875,7 @@ static void slab_init_bootstrap_cache(slab_cache_t *cache, struct slab *slab, co
 	slab->free_list = nullptr;
 	slab->tag = nullptr;
 	slab->cache = cache;
+	slab->list_owner = nullptr;
 	RESET_LIST_ITEM(&slab->list);
 
 	uint8_t *walker = slab->mem;
@@ -833,7 +885,7 @@ static void slab_init_bootstrap_cache(slab_cache_t *cache, struct slab *slab, co
 		slab->free_list = obj;
 	}
 
-	list_add(&slab->list, &cache->empty);
+	slab_list_add(slab, &cache->empty);
 }
 
 void slab_init_tag_caches(mem_malloc_tag_t *malloc_tags, size_t malloc_tag_count, mem_phy_mem_tag_t *phy_tags, size_t phy_tag_count,
