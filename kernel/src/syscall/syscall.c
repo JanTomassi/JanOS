@@ -8,6 +8,7 @@
 #include <kernel/ipc.h>
 #include <kernel/framebuffer_boot.h>
 #include <kernel/process/process_service.h>
+#include <kernel/trace.h>
 #include <arch/i386/smp.h>
 
 struct syscall_slot {
@@ -22,6 +23,26 @@ static struct syscall_stats syscall_stats;
 __attribute__((weak)) void process_account_current_syscall(uint32_t number)
 {
 	(void)number;
+}
+
+__attribute__((weak)) struct trace_context trace_context_current(void)
+{
+	return (struct trace_context){ 0 };
+}
+
+__attribute__((weak)) void trace_emit(enum trace_event_type event, uint8_t flags,
+	struct trace_context context, uint32_t arg0, uint32_t arg1, uint32_t arg2,
+	uint32_t arg3, uint32_t arg4, uint32_t arg5)
+{
+	(void)event;
+	(void)flags;
+	(void)context;
+	(void)arg0;
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	(void)arg4;
+	(void)arg5;
 }
 
 static uint64_t syscall_timestamp(void)
@@ -178,6 +199,9 @@ int32_t syscall_dispatch(syscall_frame *frame)
 		return -SYSCALL_ENOSYS;
 	uint32_t number = frame->eax;
 	process_account_current_syscall(number);
+	struct trace_context syscall_trace = trace_context_current();
+	trace_emit(TRACE_SYSCALL_ENTER, TRACE_FLAG_NONE, syscall_trace,
+		number, frame->ebx, frame->ecx, frame->edx, frame->esi, frame->eip);
 	uint64_t start = syscall_timestamp();
 	int32_t result = -SYSCALL_ENOSYS;
 	if (number < JANOS_SYS_MAX && slots[number].handler != nullptr)
@@ -189,6 +213,13 @@ int32_t syscall_dispatch(syscall_frame *frame)
 		syscall_stats.cycles[number] += elapsed;
 		syscall_stats_unlock();
 	}
+	if (result == -SYSCALL_EIPC_BLOCKED)
+		trace_emit(TRACE_SYSCALL_BLOCK, TRACE_FLAG_NONE, syscall_trace,
+			number, frame->edx, frame->esi, 0, 0, 0);
+	else
+		trace_emit(TRACE_SYSCALL_EXIT, result < 0 ? TRACE_FLAG_ERROR : TRACE_FLAG_NONE,
+			syscall_trace, number, (uint32_t)result,
+			(uint32_t)elapsed, (uint32_t)(elapsed >> 32), 0, 0);
 	/* A blocked IPC syscall has already saved its user continuation. */
 	if (result != -SYSCALL_EIPC_BLOCKED)
 		frame->eax = (uint32_t)result;
