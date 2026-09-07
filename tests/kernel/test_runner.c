@@ -111,6 +111,11 @@ static void run_pingpong_test(void)
 	if (endpoint < 0 || u32_to_decimal((uint32_t)endpoint, endpoint_text,
 	                                   sizeof(endpoint_text)) == 0)
 		panic("Failed to create pingpong endpoint\n");
+	size_t cpu_count = 0;
+	(void)smp_get_cpus(&cpu_count);
+	uint8_t client1_cpu = cpu_count > 3 ? 3 : (cpu_count > 1 ? 1 : 0);
+	if (!scheduler_set_affinity(server.process, 0))
+		panic("Failed to assign pingpong server CPU affinity\n");
 
 	const char *server_argv[] = { "pingpong", "server", endpoint_text, nullptr };
 	if (!process_start(server.process, server.entry, 3, server_argv) ||
@@ -125,21 +130,17 @@ static void run_pingpong_test(void)
 	};
 	struct process_exec_result client0;
 	struct process_exec_result client1;
-	if (!process_exec_block_device_app(&device, "pingpong", 5, client0_argv, &client0) ||
-	    !process_exec_block_device_app(&device, "pingpong", 5, client1_argv, &client1) ||
+	if (!process_load_block_device_app(&device, "pingpong", &client0) ||
+	    !process_load_block_device_app(&device, "pingpong", &client1) ||
+	    !scheduler_set_affinity(client0.process, 0) ||
+	    !scheduler_set_affinity(client1.process, client1_cpu) ||
 	    !ipc_grant_process((uint32_t)endpoint, process_pid(client0.process),
 	                       JANOS_IPC_RIGHT_SEND) ||
 	    !ipc_grant_process((uint32_t)endpoint, process_pid(client1.process),
-	                       JANOS_IPC_RIGHT_SEND))
+	                       JANOS_IPC_RIGHT_SEND) ||
+	    !process_start(client0.process, client0.entry, 5, client0_argv) ||
+	    !process_start(client1.process, client1.entry, 5, client1_argv))
 		panic("Failed to start pingpong clients\n");
-
-	size_t cpu_count = 0;
-	(void)smp_get_cpus(&cpu_count);
-	uint8_t client1_cpu = cpu_count > 3 ? 3 : (cpu_count > 1 ? 1 : 0);
-	if (!scheduler_set_affinity(server.process, 0) ||
-	    !scheduler_set_affinity(client0.process, 0) ||
-	    !scheduler_set_affinity(client1.process, client1_cpu))
-		panic("Failed to assign pingpong CPU affinity\n");
 
 	kprintf("PINGPONG_START endpoint=%u server=%u client0=%u client1=%u\n",
 	         (unsigned)endpoint, (unsigned)process_pid(server.process),
@@ -211,6 +212,12 @@ static void run_framebuffer_test(const void *multiboot_info, size_t multiboot_in
 		framebuffer_size_text, pitch_text, width_text, height_text, bpp_text,
 		type_text, font_address_text, font_size_text, "test", nullptr,
 	};
+	size_t cpu_count = 0;
+	(void)smp_get_cpus(&cpu_count);
+	uint8_t client_cpu = cpu_count > 3 ? 3 : (cpu_count > 1 ? 1 : 0);
+	uint8_t unavailable_cpu = cpu_count > 2 ? 2 : (cpu_count > 1 ? 1 : 0);
+	if (!scheduler_set_affinity(server.process, 0))
+		panic("Failed to assign framebuffer server CPU affinity\n");
 	kprintf("FBTEST_BOOTLOG\n");
 	if (!process_start(server.process, server.entry, 13, server_argv) ||
 		!process_initial_context(server.process, &server.context))
@@ -218,23 +225,18 @@ static void run_framebuffer_test(const void *multiboot_info, size_t multiboot_in
 
 	const char *unavailable_argv[] = { "fbclient", "unavailable", nullptr };
 	struct process_exec_result unavailable;
-	if (!process_exec_block_device_app(&device, "fbclient", 2, unavailable_argv,
-		&unavailable))
+	if (!process_load_block_device_app(&device, "fbclient", &unavailable) ||
+		!scheduler_set_affinity(unavailable.process, unavailable_cpu))
 		panic("Failed to start unavailable framebuffer client\n");
 	const char *client_argv[] = { "fbclient", "client", endpoint_text, "test", nullptr };
 	struct process_exec_result client;
-	if (!process_exec_block_device_app(&device, "fbclient", 4, client_argv, &client) ||
+	if (!process_load_block_device_app(&device, "fbclient", &client) ||
+		!scheduler_set_affinity(client.process, client_cpu) ||
 		!ipc_grant_process(endpoint, process_pid(client.process), JANOS_IPC_RIGHT_SEND))
 		panic("Failed to start framebuffer client\n");
-
-	size_t cpu_count = 0;
-	(void)smp_get_cpus(&cpu_count);
-	uint8_t client_cpu = cpu_count > 3 ? 3 : (cpu_count > 1 ? 1 : 0);
-	uint8_t unavailable_cpu = cpu_count > 2 ? 2 : (cpu_count > 1 ? 1 : 0);
-	if (!scheduler_set_affinity(server.process, 0) ||
-		!scheduler_set_affinity(client.process, client_cpu) ||
-		!scheduler_set_affinity(unavailable.process, unavailable_cpu))
-		panic("Failed to assign framebuffer CPU affinity\n");
+	if (!process_start(unavailable.process, unavailable.entry, 2, unavailable_argv) ||
+		!process_start(client.process, client.entry, 4, client_argv))
+		panic("Failed to start framebuffer clients\n");
 	const fatptr_t *server_pd = process_page_directory(server.process);
 	const fatptr_t *client_pd = process_page_directory(client.process);
 	bool distinct = server_pd != nullptr && client_pd != nullptr &&
