@@ -770,6 +770,8 @@ static struct list_head *vir_mem_find_prev_used_chunk(struct vmm_entry *to_alloc
 	return next_chunk;
 }
 
+static struct list_head *vir_mem_find_free_insert_pos(uintptr_t address);
+
 struct vmm_entry *vmm_alloc(size_t req_size, uint8_t flags)
 {
 	if (req_size == 0 || (req_size & (PAGE_SIZE - 1)) != 0)
@@ -796,9 +798,14 @@ struct vmm_entry *vmm_alloc(size_t req_size, uint8_t flags)
 		allocator_lock_release(lock_flags);
 		return nullptr;
 	}
+	/* Metadata allocation may recurse through vmm_alloc. Keep this range out
+	 * of the free list until its descriptor has been replaced. */
+	list_rm(&free_chunk->list);
 
 	struct vmm_entry *tag = vmm_entry_alloc();
 	if (tag == nullptr) {
+		list_add(&free_chunk->list,
+			vir_mem_find_free_insert_pos((uintptr_t)free_chunk->ptr));
 		allocator_lock_release(lock_flags);
 		return nullptr;
 	}
@@ -810,11 +817,12 @@ struct vmm_entry *vmm_alloc(size_t req_size, uint8_t flags)
 	};
 
 	if (free_chunk->size == req_size) {
-		list_rm(&free_chunk->list);
 		vmm_entry_free(free_chunk);
 	} else {
 		free_chunk->ptr += req_size;
 		free_chunk->size -= req_size;
+		list_add(&free_chunk->list,
+			vir_mem_find_free_insert_pos((uintptr_t)free_chunk->ptr));
 	}
 
 	list_add(&tag->list, vir_mem_find_prev_used_chunk(tag)->prev);
