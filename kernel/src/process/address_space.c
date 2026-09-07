@@ -2,6 +2,7 @@
 
 #include <kernel/allocator.h>
 #include <kernel/vir_mem.h>
+#include <kernel/trace.h>
 #include <list.h>
 #include <string.h>
 #include <kernel/spinlock.h>
@@ -185,7 +186,20 @@ uint32_t address_space_id(const struct address_space *space)
 
 bool address_space_activate(struct address_space *space)
 {
-	return space != nullptr && vmm_page_directory_activate(&space->page_directory);
+	if (space == nullptr)
+		return false;
+	uint32_t old_cr3;
+	__asm__ volatile("mov %%cr3, %0" : "=r"(old_cr3) : : "memory");
+	bool result = vmm_page_directory_activate(&space->page_directory);
+	if (result) {
+		uint32_t new_cr3;
+		__asm__ volatile("mov %%cr3, %0" : "=r"(new_cr3) : : "memory");
+		if (old_cr3 != new_cr3)
+			trace_emit(TRACE_CR3_SWITCH, TRACE_FLAG_NONE,
+				(struct trace_context){ 0 }, old_cr3, new_cr3,
+				space->id, 0, 0, 0);
+	}
+	return result;
 }
 
 const fatptr_t *address_space_page_directory(const struct address_space *space)
@@ -293,6 +307,9 @@ static bool address_space_map_at_kind(struct address_space *space, uintptr_t add
 		page = nullptr;
 	}
 	list_add(&mapping->list, &space->mappings);
+	trace_emit(TRACE_MAP, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		(uint32_t)address, (uint32_t)size, flags, space->id,
+		(uint32_t)physical_address, borrowed ? 1 : 0);
 	return true;
 
 fail:
@@ -359,6 +376,8 @@ bool address_space_protect(struct address_space *space, uintptr_t address,
 		if (!vmm_page_directory_protect(&space->page_directory, address + offset, flags))
 			return false;
 	mapping->virtual_range->flags = flags | VMM_ENTRY_PRESENT_BIT;
+	trace_emit(TRACE_MAP, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		(uint32_t)address, (uint32_t)size, flags, space->id, 1, 0);
 	return true;
 }
 
@@ -474,6 +493,8 @@ bool address_space_unmap(struct address_space *space, void *address)
 		struct address_mapping *mapping = list_entry(it, struct address_mapping, list);
 		if (mapping->virtual_range->ptr != address)
 			continue;
+		size_t size = mapping->virtual_range->size;
+		uint16_t flags = mapping->virtual_range->flags;
 		list_rm(&mapping->list);
 		uintptr_t mapped = (uintptr_t)address;
 		for (size_t offset = 0; offset < mapping->virtual_range->size; offset += PAGE_SIZE)
@@ -487,6 +508,9 @@ bool address_space_unmap(struct address_space *space, void *address)
 		}
 		object_free(mapping->virtual_range, sizeof(*mapping->virtual_range));
 		object_free(mapping, sizeof(*mapping));
+		trace_emit(TRACE_UNMAP, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+			(uint32_t)(uintptr_t)address, (uint32_t)size, flags,
+			space->id, 0, 0);
 		return true;
 	}
 	return false;
