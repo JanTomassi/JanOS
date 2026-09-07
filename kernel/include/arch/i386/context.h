@@ -94,7 +94,11 @@ bool i386_context_init_user(struct i386_context *context, uintptr_t entry, uintp
 
 /* Both entry points perform the same controlled kernel-to-user transition. */
 [[noreturn]] void i386_context_enter_user(const struct i386_context *context);
+/* Enter user mode from an idle CPU after moving to the process kernel stack. */
+[[noreturn]] void i386_context_enter_user_on_stack(const struct i386_context *context,
+                                                   uintptr_t kernel_stack_top);
 [[noreturn]] void i386_context_return_user(const struct i386_context *context);
+[[noreturn]] void i386_enter_idle_on_stack(uintptr_t stack_top);
 
 /* Leave an exiting process's stack before invoking its deferred cleanup. */
 [[noreturn]] void i386_reaper_enter(uintptr_t stack_top, void (*cleanup)(void *), void *argument);

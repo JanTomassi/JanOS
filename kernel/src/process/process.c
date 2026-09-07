@@ -208,6 +208,10 @@ bool process_start(struct process *process, uintptr_t entry, int argc,
 		process_lock_release(process_flags);
 		return false;
 	}
+	uint8_t current_cpu = smp_current_cpu_index();
+	bool affinity_matches = process->cpu_affinity == PROCESS_CPU_UNASSIGNED ||
+		process->cpu_affinity == current_cpu;
+	bool start_running = cpu->current_process == nullptr && affinity_matches;
 	process->user_entry = entry;
 	process->user_stack_pointer = user_stack_pointer;
 	memset(process->name, 0, sizeof(process->name));
@@ -219,25 +223,24 @@ bool process_start(struct process *process, uintptr_t entry, int argc,
 	}
 	process->initial_context = context;
 	process->saved_context = context;
-	if (cpu->current_process == nullptr) {
+	if (start_running) {
 		process->state = PROCESS_RUNNING;
-		process->owner_cpu = smp_current_cpu_index();
-		process->cpu_affinity = process->owner_cpu;
+		process->owner_cpu = current_cpu;
 		cpu->current_process = process;
 	} else {
 		process->state = PROCESS_READY;
-		process->owner_cpu = smp_current_cpu_index();
-		process->cpu_affinity = process->owner_cpu;
+		process->owner_cpu = PROCESS_CPU_UNASSIGNED;
 	}
 	process_lock_release(process_flags);
-	if (cpu->current_process == process && !i386_tss_init_current()) {
+	if (start_running && !i386_tss_init_current()) {
 		process_flags = process_lock_acquire();
 		cpu->current_process = nullptr;
 		process->state = PROCESS_NEW;
+		process->owner_cpu = PROCESS_CPU_UNASSIGNED;
 		process_lock_release(process_flags);
 		return false;
 	}
-	if (process->state == PROCESS_READY)
+	if (!start_running)
 		scheduler_process_ready(process);
 	return true;
 }

@@ -13,18 +13,204 @@
 #define SCHEDULER_CPU_LIMIT 16
 #define SCHEDULER_QUANTUM 10
 
-static struct list_head runqueues[SCHEDULER_CPU_LIMIT];
+struct scheduler_runqueue {
+	struct list_head head;
+	size_t count;
+};
+
+static struct scheduler_runqueue runqueues[SCHEDULER_CPU_LIMIT];
 static spinlock_t scheduler_lock = { 0 };
 static spinlock_t scheduler_stats_lock = { 0 };
 static bool initialized;
 static uint32_t ticks[SCHEDULER_CPU_LIMIT];
 static bool reschedule_pending[SCHEDULER_CPU_LIMIT];
 static struct scheduler_stats scheduler_stats;
+static uint8_t placement_cursor;
 
 static void runqueue_enqueue(struct list_head *entry, struct list_head *queue)
 {
 	/* list_add inserts at the front; use the previous node for FIFO order. */
 	list_add(entry, queue->prev);
+}
+
+static bool scheduler_cpu_online(uint8_t cpu)
+{
+	size_t count = 0;
+	struct cpu_info *cpus = smp_get_cpus(&count);
+	return cpus != nullptr && cpu < SCHEDULER_CPU_LIMIT && cpu < count &&
+		__atomic_load_n(&cpus[cpu].online, __ATOMIC_ACQUIRE);
+}
+
+static struct cpu_info *scheduler_cpu_table(size_t *count)
+{
+	return smp_get_cpus(count);
+}
+
+static bool process_is_current_locked(const struct process *process)
+{
+	if (process == nullptr)
+		return false;
+	size_t count = 0;
+	struct cpu_info *cpus = scheduler_cpu_table(&count);
+	if (cpus == nullptr)
+		return false;
+	for (size_t cpu = 0; cpu < count && cpu < SCHEDULER_CPU_LIMIT; ++cpu)
+		if (cpus[cpu].current_process == process)
+			return true;
+	return false;
+}
+
+static uint8_t runqueue_find_cpu_locked(const struct process *process)
+{
+	if (process == nullptr)
+		return PROCESS_CPU_UNASSIGNED;
+	struct list_head *link = process_run_link((struct process *)process);
+	uint8_t recorded = process_queued_cpu(process);
+	if (recorded < SCHEDULER_CPU_LIMIT) {
+		struct scheduler_runqueue *queue = &runqueues[recorded];
+		for (struct list_head *it = queue->head.next; it != &queue->head;
+		     it = it->next) {
+			if (it == link)
+				return recorded;
+		}
+	}
+	for (size_t cpu = 0; cpu < SCHEDULER_CPU_LIMIT; ++cpu) {
+		struct scheduler_runqueue *queue = &runqueues[cpu];
+		for (struct list_head *it = queue->head.next; it != &queue->head;
+		     it = it->next) {
+			if (it == link)
+				return (uint8_t)cpu;
+		}
+	}
+	return PROCESS_CPU_UNASSIGNED;
+}
+
+static bool runqueue_remove_locked(struct process *process)
+{
+	if (process == nullptr || !process_is_queued(process))
+		return false;
+	uint8_t cpu = runqueue_find_cpu_locked(process);
+	if (cpu >= SCHEDULER_CPU_LIMIT)
+		return false;
+	struct scheduler_runqueue *queue = &runqueues[cpu];
+	list_rm(process_run_link(process));
+	RESET_LIST_ITEM(process_run_link(process));
+	if (queue->count != 0)
+		--queue->count;
+	process_set_queued(process, false);
+	process_set_queued_cpu(process, PROCESS_CPU_UNASSIGNED);
+	return true;
+}
+
+static void runqueue_enqueue_locked(struct process *process, uint8_t cpu)
+{
+	if (process == nullptr || cpu >= SCHEDULER_CPU_LIMIT ||
+		process_is_queued(process))
+		return;
+	struct scheduler_runqueue *queue = &runqueues[cpu];
+	runqueue_enqueue(process_run_link(process), &queue->head);
+	++queue->count;
+	process_set_queued(process, true);
+	process_set_queued_cpu(process, cpu);
+}
+
+static size_t runqueue_load_locked(uint8_t cpu, const struct cpu_info *cpus)
+{
+	return runqueues[cpu].count + (cpus[cpu].current_process != nullptr ? 1u : 0u);
+}
+
+static bool process_can_run_on_cpu_locked(const struct process *process,
+	                                          uint8_t cpu)
+{
+	if (process == nullptr || !scheduler_cpu_online(cpu))
+		return false;
+	uint8_t affinity = process_cpu_affinity(process);
+	return affinity == PROCESS_CPU_UNASSIGNED || affinity == cpu;
+}
+
+static uint8_t choose_cpu_locked(const struct process *process)
+{
+	if (process == nullptr)
+		return PROCESS_CPU_UNASSIGNED;
+	uint8_t affinity = process_cpu_affinity(process);
+	if (affinity != PROCESS_CPU_UNASSIGNED)
+		return scheduler_cpu_online(affinity) ? affinity : PROCESS_CPU_UNASSIGNED;
+
+	size_t count = 0;
+	struct cpu_info *cpus = scheduler_cpu_table(&count);
+	if (cpus == nullptr || count == 0)
+		return PROCESS_CPU_UNASSIGNED;
+
+	uint8_t selected = PROCESS_CPU_UNASSIGNED;
+	size_t selected_load = (size_t)-1;
+	for (size_t offset = 0; offset < SCHEDULER_CPU_LIMIT; ++offset) {
+		uint8_t cpu = (uint8_t)((placement_cursor + offset) % SCHEDULER_CPU_LIMIT);
+		if (cpu >= count || !process_can_run_on_cpu_locked(process, cpu))
+			continue;
+		size_t load = runqueue_load_locked(cpu, cpus);
+		if (selected == PROCESS_CPU_UNASSIGNED || load < selected_load) {
+			selected = cpu;
+			selected_load = load;
+		}
+	}
+	if (selected != PROCESS_CPU_UNASSIGNED)
+		placement_cursor = (uint8_t)((selected + 1u) % SCHEDULER_CPU_LIMIT);
+	return selected;
+}
+
+static bool runqueue_has_stealable_locked(uint8_t cpu,
+	                                         const struct process *exclude)
+{
+	struct scheduler_runqueue *queue = &runqueues[cpu];
+	for (struct list_head *it = queue->head.next; it != &queue->head;
+	     it = it->next) {
+		struct process *process = process_from_run_link(it);
+		if (process != exclude && process_get_state(process) == PROCESS_READY &&
+			process_cpu_affinity(process) == PROCESS_CPU_UNASSIGNED)
+			return true;
+	}
+	return false;
+}
+
+static struct process *runqueue_steal_locked(uint8_t target,
+	                                             const struct process *exclude)
+{
+	if (!scheduler_cpu_online(target))
+		return nullptr;
+	size_t count = 0;
+	struct cpu_info *cpus = scheduler_cpu_table(&count);
+	if (cpus == nullptr)
+		return nullptr;
+
+	uint8_t donor = PROCESS_CPU_UNASSIGNED;
+	size_t donor_load = 0;
+	for (size_t offset = 0; offset < SCHEDULER_CPU_LIMIT; ++offset) {
+		uint8_t cpu = (uint8_t)((placement_cursor + offset) % SCHEDULER_CPU_LIMIT);
+		if (cpu >= count || cpu == target || !scheduler_cpu_online(cpu) ||
+			runqueues[cpu].count <= donor_load ||
+			!runqueue_has_stealable_locked(cpu, exclude))
+			continue;
+		donor = cpu;
+		donor_load = runqueues[cpu].count;
+	}
+	if (donor == PROCESS_CPU_UNASSIGNED)
+		return nullptr;
+
+	struct scheduler_runqueue *queue = &runqueues[donor];
+	for (struct list_head *it = queue->head.next; it != &queue->head;) {
+		struct list_head *next = it->next;
+		struct process *process = process_from_run_link(it);
+		if (process_get_state(process) != PROCESS_READY) {
+			runqueue_remove_locked(process);
+		} else if (process != exclude &&
+		           process_cpu_affinity(process) == PROCESS_CPU_UNASSIGNED) {
+			runqueue_remove_locked(process);
+			process_set_owner_cpu(process, target);
+			return process;
+		}
+		it = next;
+	}
+	return nullptr;
 }
 
 void scheduler_init(void)
@@ -34,42 +220,46 @@ void scheduler_init(void)
 	spin_lock_init(&scheduler_lock);
 	spin_lock_init(&scheduler_stats_lock);
 	scheduler_stats = (struct scheduler_stats){ 0 };
-	for (size_t i = 0; i < SCHEDULER_CPU_LIMIT; ++i)
-		RESET_LIST_ITEM(&runqueues[i]);
+	for (size_t i = 0; i < SCHEDULER_CPU_LIMIT; ++i) {
+		runqueues[i] = (struct scheduler_runqueue){ 0 };
+		RESET_LIST_ITEM(&runqueues[i].head);
+	}
+	placement_cursor = 0;
 	initialized = true;
 }
 
 void scheduler_process_ready(struct process *process)
 {
-	if (process == nullptr || process_get_state(process) != PROCESS_READY)
+	if (process == nullptr)
 		return;
 	scheduler_init();
-	uint8_t cpu = process_cpu_affinity(process);
-	if (cpu >= SCHEDULER_CPU_LIMIT)
-		cpu = smp_current_cpu_index();
-	if (cpu >= SCHEDULER_CPU_LIMIT)
-		cpu = 0;
-	if (process_cpu_affinity(process) == PROCESS_CPU_UNASSIGNED)
-		(void)process_set_affinity(process, cpu);
+	uint8_t cpu = PROCESS_CPU_UNASSIGNED;
 	uint32_t flags = spin_lock_irqsave(&scheduler_lock);
-	if (!process_is_queued(process)) {
-		runqueue_enqueue(process_run_link(process), &runqueues[cpu]);
-		process_set_queued(process, true);
+	if (process_get_state(process) == PROCESS_READY && !process_is_queued(process) &&
+		!process_is_current_locked(process)) {
+		cpu = choose_cpu_locked(process);
+		if (cpu < SCHEDULER_CPU_LIMIT)
+			runqueue_enqueue_locked(process, cpu);
 	}
 	spin_unlock_irqrestore(&scheduler_lock, flags);
-	smp_send_scheduler_ipi(cpu);
+	if (cpu < SCHEDULER_CPU_LIMIT)
+		smp_send_scheduler_ipi(cpu);
 }
 
-static struct process *dequeue(uint8_t cpu)
+static struct process *runqueue_dequeue_locked(uint8_t cpu)
 {
 	if (cpu >= SCHEDULER_CPU_LIMIT)
 		return nullptr;
-	while (runqueues[cpu].next != &runqueues[cpu]) {
-		struct list_head *link = runqueues[cpu].next;
+	struct scheduler_runqueue *queue = &runqueues[cpu];
+	while (queue->head.next != &queue->head) {
+		struct list_head *link = queue->head.next;
+		struct process *process = process_from_run_link(link);
 		list_rm(link);
 		RESET_LIST_ITEM(link);
-		struct process *process = process_from_run_link(link);
+		if (queue->count != 0)
+			--queue->count;
 		process_set_queued(process, false);
+		process_set_queued_cpu(process, PROCESS_CPU_UNASSIGNED);
 		if (process_get_state(process) == PROCESS_READY)
 			return process;
 	}
@@ -101,6 +291,9 @@ static bool save_user_frame(struct process *process,
 		.eip = frame->eip, .cs = frame->cs, .eflags = frame->eflags,
 		.useresp = frame->useresp, .ss = frame->ss,
 	};
+	const fatptr_t *page_directory = process_page_directory(process);
+	if (page_directory != nullptr)
+		saved.cr3 = (uint32_t)(uintptr_t)page_directory->ptr;
 	if (ipc_wait)
 		return process_ipc_wait_save_context(process, &saved);
 	process_save_context(process, &saved);
@@ -117,32 +310,53 @@ static void schedule(struct i386_trap_frame *frame, bool rotate)
 		index = 0;
 	uint32_t flags = spin_lock_irqsave(&scheduler_lock);
 	struct process *current = cpu->current_process;
+	uint8_t wake_cpu = PROCESS_CPU_UNASSIGNED;
 	if (current != nullptr && process_get_state(current) == PROCESS_RUNNING &&
 		frame != nullptr && (frame->cs & 3u) == 3u) {
 		save_user_frame(current, frame, false);
 		if (rotate && process_get_state(current) == PROCESS_RUNNING) {
-			process_set_state(current, PROCESS_READY);
-			uint8_t target = process_cpu_affinity(current);
-			if (target >= SCHEDULER_CPU_LIMIT)
-				target = index;
-			runqueue_enqueue(process_run_link(current), &runqueues[target]);
-			process_set_queued(current, true);
+			if (process_set_state(current, PROCESS_READY)) {
+				uint8_t affinity = process_cpu_affinity(current);
+				wake_cpu = affinity == PROCESS_CPU_UNASSIGNED ? index : affinity;
+				if (!process_can_run_on_cpu_locked(current, wake_cpu))
+					wake_cpu = PROCESS_CPU_UNASSIGNED;
+				if (wake_cpu < SCHEDULER_CPU_LIMIT)
+					runqueue_enqueue_locked(current, wake_cpu);
+			}
 		}
 	}
-	struct process *next = dequeue(index);
+	/* A wakeup may race with the final blocking handoff. Requeue the process
+	 * before releasing the scheduler lock instead of leaving it READY and lost. */
+	if (current != nullptr && process_get_state(current) == PROCESS_READY &&
+		!process_is_queued(current)) {
+		wake_cpu = choose_cpu_locked(current);
+		if (wake_cpu < SCHEDULER_CPU_LIMIT)
+			runqueue_enqueue_locked(current, wake_cpu);
+	}
+	struct process *next = nullptr;
+	if (index < SCHEDULER_CPU_LIMIT)
+		next = runqueue_dequeue_locked(index);
+	if (next == nullptr)
+		next = runqueue_steal_locked(index, current);
 	struct i386_context next_context;
 	bool enter_direct = false;
 	bool enter_idle = false;
+	uintptr_t enter_stack_top = 0;
 	if (next != nullptr) {
+		bool user_frame = frame != nullptr && (frame->cs & 3u) == 3u;
 		process_set_state(next, PROCESS_RUNNING);
+		process_set_owner_cpu(next, index);
 		cpu->current_process = next;
-		(void)address_space_activate(process_address_space(next));
 		(void)i386_tss_set_current_kernel_stack((uintptr_t)process_stack_top(process_kernel_stack(next)));
 		if (process_load_context(next, &next_context)) {
-			if (frame != nullptr && (frame->cs & 3u) == 3u)
+			if (user_frame) {
+				(void)address_space_activate(process_address_space(next));
 				frame_from_context(frame, &next_context);
-			else
+			}
+			else {
 				enter_direct = true;
+				enter_stack_top = (uintptr_t)process_stack_top(process_kernel_stack(next));
+			}
 		}
 	} else {
 		/* A blocked or exited process must never remain current while idle. */
@@ -155,10 +369,12 @@ static void schedule(struct i386_trap_frame *frame, bool rotate)
 		++scheduler_stats.context_switches;
 	spin_unlock_irqrestore(&scheduler_stats_lock, stats_flags);
 	spin_unlock_irqrestore(&scheduler_lock, flags);
+	if (wake_cpu < SCHEDULER_CPU_LIMIT && wake_cpu != index)
+		smp_send_scheduler_ipi(wake_cpu);
 	if (enter_direct)
-		i386_context_enter_user(&next_context);
+		i386_context_enter_user_on_stack(&next_context, enter_stack_top);
 	if (enter_idle)
-		scheduler_idle();
+		i386_enter_idle_on_stack((uintptr_t)cpu->stack_top);
 }
 
 void scheduler_tick(struct i386_trap_frame *frame)
@@ -207,6 +423,14 @@ void scheduler_lapic_timer(struct i386_trap_frame *frame)
 	scheduler_tick(frame);
 }
 
+uint32_t scheduler_tick_count(void)
+{
+	uint32_t flags = spin_lock_irqsave(&scheduler_stats_lock);
+	uint32_t count = (uint32_t)scheduler_stats.total_ticks;
+	spin_unlock_irqrestore(&scheduler_stats_lock, flags);
+	return count;
+}
+
 void scheduler_ipi(struct i386_trap_frame *frame)
 {
 	if (!initialized)
@@ -235,16 +459,7 @@ bool scheduler_block_current(struct wait_queue *queue, struct i386_trap_frame *f
 	if (process_get_state(current) != PROCESS_BLOCKED) {
 		if (process_get_state(current) == PROCESS_READY) {
 			uint32_t flags = spin_lock_irqsave(&scheduler_lock);
-			for (size_t i = 0; i < SCHEDULER_CPU_LIMIT; ++i) {
-				list_for_each(&runqueues[i]) {
-					if (it != process_run_link(current))
-						continue;
-					list_rm(it);
-					RESET_LIST_ITEM(it);
-					process_set_queued(current, false);
-					break;
-				}
-			}
+			runqueue_remove_locked(current);
 			process_set_state(current, PROCESS_RUNNING);
 			spin_unlock_irqrestore(&scheduler_lock, flags);
 			return false;
@@ -259,16 +474,7 @@ bool scheduler_block_current(struct wait_queue *queue, struct i386_trap_frame *f
 	if (!saved && !process_ipc_wait_active(current) &&
 		process_get_state(current) == PROCESS_READY) {
 		uint32_t flags = spin_lock_irqsave(&scheduler_lock);
-		for (size_t i = 0; i < SCHEDULER_CPU_LIMIT; ++i) {
-			list_for_each(&runqueues[i]) {
-				if (it != process_run_link(current))
-					continue;
-				list_rm(it);
-				RESET_LIST_ITEM(it);
-				process_set_queued(current, false);
-				break;
-			}
-		}
+		runqueue_remove_locked(current);
 		(void)process_set_state(current, PROCESS_RUNNING);
 		spin_unlock_irqrestore(&scheduler_lock, flags);
 		return false;
@@ -283,41 +489,72 @@ bool scheduler_wake(struct process *process)
 	return queue != nullptr && process_wake(process, queue);
 }
 
+static uint8_t process_running_cpu_locked(const struct process *process)
+{
+	if (process == nullptr)
+		return PROCESS_CPU_UNASSIGNED;
+	size_t count = 0;
+	struct cpu_info *cpus = scheduler_cpu_table(&count);
+	if (cpus == nullptr)
+		return PROCESS_CPU_UNASSIGNED;
+	uint8_t owner = process_owner_cpu(process);
+	if (owner < count && owner < SCHEDULER_CPU_LIMIT &&
+		cpus[owner].current_process == process)
+		return owner;
+	for (size_t cpu = 0; cpu < count && cpu < SCHEDULER_CPU_LIMIT; ++cpu)
+		if (cpus[cpu].current_process == process)
+			return (uint8_t)cpu;
+	return PROCESS_CPU_UNASSIGNED;
+}
+
 bool scheduler_set_affinity(struct process *process, uint8_t cpu)
 {
-	size_t count = 0;
-	smp_get_cpus(&count);
-	if (cpu >= count || cpu >= SCHEDULER_CPU_LIMIT || process == nullptr)
+	if (process == nullptr || !scheduler_cpu_online(cpu))
 		return false;
+	scheduler_init();
+	uint8_t local_cpu = smp_current_cpu_index();
+	uint8_t queued_notify = PROCESS_CPU_UNASSIGNED;
+	uint8_t running_notify = PROCESS_CPU_UNASSIGNED;
 	uint32_t flags = spin_lock_irqsave(&scheduler_lock);
+	enum process_state state = process_get_state(process);
+	if (state == PROCESS_ZOMBIE || state == PROCESS_DEAD) {
+		spin_unlock_irqrestore(&scheduler_lock, flags);
+		return false;
+	}
 	uint8_t old_cpu = process_cpu_affinity(process);
 	if (old_cpu == cpu) {
+		if (state == PROCESS_READY && !process_is_queued(process)) {
+			runqueue_enqueue_locked(process, cpu);
+			queued_notify = cpu;
+		}
 		spin_unlock_irqrestore(&scheduler_lock, flags);
+		if (queued_notify < SCHEDULER_CPU_LIMIT)
+			smp_send_scheduler_ipi(queued_notify);
 		return true;
 	}
-	if (process_is_queued(process)) {
-		if (old_cpu < SCHEDULER_CPU_LIMIT) {
-			list_rm(process_run_link(process));
-		} else {
-			for (size_t i = 0; i < SCHEDULER_CPU_LIMIT; ++i) {
-				list_for_each(&runqueues[i]) {
-					if (it != process_run_link(process))
-						continue;
-					list_rm(it);
-					break;
-				}
-			}
-		}
-		RESET_LIST_ITEM(process_run_link(process));
-		process_set_queued(process, false);
+	if (process_is_queued(process) && !runqueue_remove_locked(process)) {
+		spin_unlock_irqrestore(&scheduler_lock, flags);
+		return false;
 	}
 	bool result = process_set_affinity(process, cpu);
-	if (result && process_get_state(process) == PROCESS_READY)
-		runqueue_enqueue(process_run_link(process), &runqueues[cpu]),
-		process_set_queued(process, true);
+	if (result && state == PROCESS_READY) {
+		runqueue_enqueue_locked(process, cpu);
+		queued_notify = cpu;
+	}
+	if (result && state == PROCESS_RUNNING) {
+		uint8_t running_cpu = process_running_cpu_locked(process);
+		if (running_cpu < SCHEDULER_CPU_LIMIT && running_cpu != cpu) {
+			if (running_cpu == local_cpu)
+				reschedule_pending[running_cpu] = true;
+			else
+				running_notify = running_cpu;
+		}
+	}
 	spin_unlock_irqrestore(&scheduler_lock, flags);
-	if (result && cpu != smp_current_cpu_index())
-		smp_send_scheduler_ipi(cpu);
+	if (queued_notify < SCHEDULER_CPU_LIMIT)
+		smp_send_scheduler_ipi(queued_notify);
+	if (running_notify < SCHEDULER_CPU_LIMIT)
+		smp_send_scheduler_ipi(running_notify);
 	return result;
 }
 

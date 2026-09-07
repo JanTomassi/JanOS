@@ -13,6 +13,8 @@ struct i386_gdtr {
 } __attribute__((packed));
 
 [[noreturn]] extern void i386_context_enter_asm(const struct i386_context *context);
+[[noreturn]] extern void i386_context_enter_on_stack_asm(
+	const struct i386_context *context, uintptr_t kernel_stack_top);
 extern uint64_t gdt[5];
 
 static bool bsp_tss_loaded;
@@ -157,6 +159,12 @@ bool i386_context_init_user(struct i386_context *context, uintptr_t entry,
 [[noreturn]] void i386_context_enter_user(const struct i386_context *context)
 {
 	i386_context_enter_asm(context);
+}
+
+[[noreturn]] void i386_context_enter_user_on_stack(const struct i386_context *context,
+	                                                   uintptr_t kernel_stack_top)
+{
+	i386_context_enter_on_stack_asm(context, kernel_stack_top);
 }
 
 [[noreturn]] void i386_context_return_user(const struct i386_context *context)
