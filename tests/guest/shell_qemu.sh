@@ -6,6 +6,7 @@ iso=$2
 disk=${3:-}
 smp=${JANOS_QEMU_SMP:-2}
 resmon_stress_count=${JANOS_RESMON_STRESS_COUNT:-0}
+key_delay=${JANOS_QEMU_KEY_DELAY:-0.12}
 log=$(mktemp)
 keep_log=0
 if [ -n "${JANOS_QEMU_LOG:-}" ]; then
@@ -62,7 +63,7 @@ fi
 send_keys() {
 	for key in "$@"; do
 		printf 'sendkey %s\n' "$key"
-		sleep 0.12
+		sleep "$key_delay"
 	done
 }
 

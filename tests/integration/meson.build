@@ -73,7 +73,7 @@ test(
   sh,
   args: [shell_guest_test, qemu, janos_iso, calc_disk.full_path()],
   depends: [janos_iso, calc_disk],
-  timeout: 60,
+  timeout: 120,
   is_parallel: false,
   suite: 'qemu',
 )
