@@ -13,8 +13,9 @@ static void print(const char *text)
 
 static void print_integer(calc_int32_t value)
 {
-	char buffer[12];
+	char buffer[13];
 	calc_size_t position = sizeof(buffer);
+	buffer[--position] = '\n';
 	calc_uint32_t magnitude = value < 0 ? (calc_uint32_t)(-(long long)value) : (calc_uint32_t)value;
 	if (magnitude == 0)
 		buffer[--position] = '0';
@@ -51,7 +52,6 @@ static int evaluate(const char *expression)
 	enum calc_status status = calc_eval(expression, (calc_size_t)strlen(expression), &result);
 	if (status == CALC_OK) {
 		print_integer(result);
-		print("\n");
 	} else {
 		print("error: ");
 		print(calc_status_string(status));
@@ -81,7 +81,6 @@ static bool handle_line(char *input, size_t *length, char *last_input,
 	} else if (command_is(input, "cpu")) {
 		print("calc cpu=");
 		print_integer(janos_cpu_get());
-		print("\n");
 	} else {
 		const char *expression = input;
 		if (command_is(input, "calc")) {
@@ -199,7 +198,7 @@ int main(int argc, char **argv)
 		if (command_is(input, "cpu")) {
 			print("calc cpu=");
 			print_integer(janos_cpu_get());
-			print("\ncalc> ");
+			print("calc> ");
 			continue;
 		}
 		const char *expression = input;
@@ -212,7 +211,6 @@ int main(int argc, char **argv)
 		enum calc_status status = calc_eval(expression, (calc_size_t)strlen(expression), &result);
 		if (status == CALC_OK) {
 			print_integer(result);
-			print("\n");
 		} else {
 			print("error: ");
 			print(calc_status_string(status));

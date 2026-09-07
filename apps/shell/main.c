@@ -67,6 +67,41 @@ static bool command_is(const char *line, const char *command)
 		(line[position] == '\0' || line[position] == ' ' || line[position] == '\t');
 }
 
+static void append_text(char *buffer, size_t *length, size_t capacity,
+                        const char *text)
+{
+	while (text != nullptr && text[0] != '\0' && *length + 1 < capacity)
+		buffer[(*length)++] = *text++;
+}
+
+static void append_uint(char *buffer, size_t *length, size_t capacity,
+                        uint32_t value)
+{
+	char digits[10];
+	size_t count = 0;
+	if (value == 0)
+		digits[count++] = '0';
+	while (value != 0) {
+		digits[count++] = (char)('0' + value % 10u);
+		value /= 10u;
+	}
+	while (count != 0 && *length + 1 < capacity)
+		buffer[(*length)++] = digits[--count];
+}
+
+static const char *process_state_name(uint32_t state)
+{
+	switch (state) {
+	case JANOS_PROCESS_NEW: return "new";
+	case JANOS_PROCESS_READY: return "ready";
+	case JANOS_PROCESS_RUNNING: return "running";
+	case JANOS_PROCESS_BLOCKED: return "blocked";
+	case JANOS_PROCESS_ZOMBIE: return "zombie";
+	case JANOS_PROCESS_DEAD: return "dead";
+	default: return "unknown";
+	}
+}
+
 static const char *command_argument(const char *line, const char *command)
 {
 	const char *argument = line + strlen(command);
@@ -75,33 +110,46 @@ static const char *command_argument(const char *line, const char *command)
 	return argument;
 }
 
+static size_t append_process(char *buffer, size_t length, size_t capacity,
+                             const struct janos_process_info *process)
+{
+	append_text(buffer, &length, capacity, "pid=");
+	append_uint(buffer, &length, capacity, process->pid);
+	append_text(buffer, &length, capacity, " name=");
+	append_text(buffer, &length, capacity, process->name);
+	append_text(buffer, &length, capacity, " state=");
+	append_text(buffer, &length, capacity, process_state_name(process->state));
+	append_text(buffer, &length, capacity, " cpu=");
+	append_uint(buffer, &length, capacity, process->cpu);
+	append_text(buffer, &length, capacity, " affinity=");
+	if (process->affinity == 0xffu)
+		append_text(buffer, &length, capacity, "any");
+	else
+		append_uint(buffer, &length, capacity, process->affinity);
+	append_text(buffer, &length, capacity, " entry=");
+	append_uint(buffer, &length, capacity, process->entry);
+	append_text(buffer, &length, capacity, " address-space=");
+	append_uint(buffer, &length, capacity, process->address_space);
+	return length;
+}
+
 static void print_process(const struct janos_process_info *process)
 {
-	print("pid=");
-	print_uint(process->pid);
-	print(" name=");
-	print(process->name);
-	print(" state=");
-	switch (process->state) {
-	case JANOS_PROCESS_NEW: print("new"); break;
-	case JANOS_PROCESS_READY: print("ready"); break;
-	case JANOS_PROCESS_RUNNING: print("running"); break;
-	case JANOS_PROCESS_BLOCKED: print("blocked"); break;
-	case JANOS_PROCESS_ZOMBIE: print("zombie"); break;
-	case JANOS_PROCESS_DEAD: print("dead"); break;
-	default: print("unknown"); break;
-	}
-	print(" cpu=");
-	print_uint(process->cpu);
-	print(" affinity=");
-	if (process->affinity == 0xffu)
-		print("any");
-	else
-		print_uint(process->affinity);
-	print(" entry=");
-	print_uint(process->entry);
-	print(" address-space=");
-	print_uint(process->address_space);
+	char buffer[192];
+	size_t length = append_process(buffer, 0, sizeof(buffer), process);
+	append_text(buffer, &length, sizeof(buffer), "\n");
+	(void)write(1, buffer, length);
+}
+
+static void print_started_process(const char *prefix,
+                                  const struct janos_process_info *process)
+{
+	char buffer[224];
+	size_t length = 0;
+	append_text(buffer, &length, sizeof(buffer), prefix);
+	length = append_process(buffer, length, sizeof(buffer), process);
+	append_text(buffer, &length, sizeof(buffer), "\n");
+	(void)write(1, buffer, length);
 }
 
 static int32_t framebuffer_call(const struct shell_state *state, uint32_t type,
@@ -265,7 +313,6 @@ static void print_process_list(const struct shell_state *state)
 			return;
 		}
 		print_process(&reply.process);
-		print("\n");
 	}
 }
 
@@ -429,9 +476,7 @@ static bool dispatch(struct shell_state *state)
 			print_uint((uint32_t)-result);
 			print("\n");
 		} else {
-			print("calc started via IPC ");
-			print_process(&process);
-			print("\n");
+			print_started_process("calc started via IPC ", &process);
 			state->foreground_pid = process.pid;
 			state->foreground_endpoint = endpoint;
 			state->foreground_input = true;
@@ -449,9 +494,7 @@ static bool dispatch(struct shell_state *state)
 			print_uint((uint32_t)-result);
 			print("\n");
 		} else {
-			print("resmon started ");
-			print_process(&process);
-			print("\n");
+			print_started_process("resmon started ", &process);
 			state->foreground_pid = process.pid;
 			state->foreground_endpoint = 0;
 			state->foreground_input = false;
