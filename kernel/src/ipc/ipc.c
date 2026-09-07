@@ -530,7 +530,7 @@ static int32_t ipc_send(syscall_frame *frame, void *context)
 		/* A nonblocking call must never alter scheduler state. */
 		if (timeout != 0) {
 			uint32_t deadline = timeout == JANOS_IPC_TIMEOUT_INFINITE ?
-				JANOS_IPC_TIMEOUT_INFINITE : (uint32_t)GLOBAL_TICK + timeout;
+				JANOS_IPC_TIMEOUT_INFINITE : timer_current_tick() + timeout;
 			if (!process_ipc_wait_begin(current, call ? JANOS_SYS_IPC_CALL : JANOS_SYS_IPC_SEND,
 				reply_buffer, deadline) ||
 			    !process_ipc_wait_set_message(current, frame->ebx, &message) ||
@@ -575,7 +575,7 @@ static int32_t ipc_send(syscall_frame *frame, void *context)
 	uint32_t deadline = 0;
 	if (timeout != 0) {
 		deadline = timeout == JANOS_IPC_TIMEOUT_INFINITE ?
-			JANOS_IPC_TIMEOUT_INFINITE : (uint32_t)GLOBAL_TICK + timeout;
+			JANOS_IPC_TIMEOUT_INFINITE : timer_current_tick() + timeout;
 		if (!process_ipc_wait_begin(current, call ? JANOS_SYS_IPC_CALL : JANOS_SYS_IPC_SEND,
 			reply_buffer, deadline) ||
 		    !process_block(current, &endpoint->replies)) {
@@ -663,7 +663,7 @@ static int32_t ipc_receive(syscall_frame *frame, void *context)
 		}
 		if (frame->edx != 0) {
 			uint32_t deadline = frame->edx == JANOS_IPC_TIMEOUT_INFINITE ?
-				JANOS_IPC_TIMEOUT_INFINITE : (uint32_t)GLOBAL_TICK + frame->edx;
+				JANOS_IPC_TIMEOUT_INFINITE : timer_current_tick() + frame->edx;
 			struct trace_context receive_trace =
 				trace_context_start(process_trace_context(current));
 			if (!process_ipc_wait_begin(current, JANOS_SYS_IPC_RECEIVE, frame->ecx,
@@ -1066,7 +1066,7 @@ void ipc_process_cleanup(struct process *process)
 static bool deadline_expired(uint32_t deadline)
 {
 	return deadline != JANOS_IPC_TIMEOUT_INFINITE &&
-		(int32_t)((uint32_t)GLOBAL_TICK - deadline) >= 0;
+		(int32_t)(timer_current_tick() - deadline) >= 0;
 }
 
 void ipc_tick(void)

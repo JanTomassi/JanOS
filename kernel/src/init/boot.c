@@ -16,6 +16,7 @@
 #include <kernel/framebuffer_boot.h>
 #include <kernel/memblock.h>
 #include <kernel/stage5.h>
+#include <kernel/timer.h>
 
 #include <arch/i386/ata_pio.h>
 #include <arch/i386/control_register.h>
@@ -45,11 +46,16 @@ extern void idt_init(void);
 extern void init_kmalloc(void);
 
 size_t GLOBAL_TICK = 0;
+static uint32_t pit_tick_markers;
+
 static void pit_tick_handler(uint8_t irq_line, void *context)
 {
 	(void)irq_line;
 	(void)context;
-	++GLOBAL_TICK;
+	uint32_t marker = __atomic_add_fetch(&pit_tick_markers, 1, __ATOMIC_RELAXED);
+	if (marker <= 3)
+		kprintf("[timer] pit irq marker=%u global=%u\n", marker,
+			(unsigned)timer_current_tick());
 }
 
 static void pit_init(void)

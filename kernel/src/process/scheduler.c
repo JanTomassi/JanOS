@@ -24,6 +24,17 @@ static bool initialized;
 static uint32_t ticks[SCHEDULER_CPU_LIMIT];
 static bool reschedule_pending[SCHEDULER_CPU_LIMIT];
 static struct scheduler_stats scheduler_stats;
+static uint32_t scheduler_tick_markers;
+
+static void scheduler_record_tick(void)
+{
+	__atomic_add_fetch(&GLOBAL_TICK, (size_t)1, __ATOMIC_RELAXED);
+	uint32_t marker = __atomic_add_fetch(&scheduler_tick_markers, 1,
+		__ATOMIC_RELAXED);
+	if (marker <= 4)
+		kprintf("[timer] scheduler tick marker=%u global=%u cpu=%u\n", marker,
+			(unsigned)timer_current_tick(), (unsigned)smp_current_cpu_index());
+}
 
 static void runqueue_enqueue(struct list_head *entry, struct list_head *queue)
 {
@@ -200,6 +211,7 @@ void scheduler_tick(struct i386_trap_frame *frame)
 {
 	if (!initialized)
 		return;
+	scheduler_record_tick();
 	struct cpu_info *accounting_cpu = smp_current_cpu();
 	struct process *accounting_process = accounting_cpu == nullptr ? nullptr :
 		accounting_cpu->current_process;
@@ -224,7 +236,7 @@ void scheduler_tick(struct i386_trap_frame *frame)
 	trace_emit(TRACE_SCHEDULE_POINT, TRACE_FLAG_NONE,
 		process_trace_context(accounting_process), cpu, ticks[cpu],
 		accounting_process == nullptr ? 0 : process_pid(accounting_process),
-		reschedule_pending[cpu] ? 1 : 0, (uint32_t)GLOBAL_TICK, 0);
+		reschedule_pending[cpu] ? 1 : 0, timer_current_tick(), 0);
 	bool user_frame = frame != nullptr && (frame->cs & 3u) == 3u;
 	if (reschedule_pending[cpu] && user_frame) {
 		reschedule_pending[cpu] = false;

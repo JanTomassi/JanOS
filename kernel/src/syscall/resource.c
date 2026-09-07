@@ -1,18 +1,22 @@
 #include <kernel/resource.h>
 
 #include <kernel/allocator.h>
+#include <kernel/display.h>
 #include <kernel/ipc.h>
 #include <kernel/mem_allocs.h>
 #include <kernel/phy_mem.h>
 #include <kernel/process/process.h>
 #include <kernel/scheduler.h>
 #include <kernel/syscall.h>
+#include <kernel/timer.h>
 #include <kernel/vir_mem.h>
 #include <arch/i386/smp.h>
 
 #include <janos/resource.h>
 
 #include <string.h>
+
+static uint32_t resource_snapshot_markers;
 
 static void resource_collect(struct janos_resource_snapshot *snapshot)
 {
@@ -129,7 +133,15 @@ static int32_t resource_snapshot_handler(syscall_frame *frame, void *context)
 	uint32_t old_page_directory;
 	if (!activate_kernel_space(&old_page_directory))
 		return -SYSCALL_EFAULT;
+	uint32_t marker = __atomic_add_fetch(&resource_snapshot_markers, 1,
+		__ATOMIC_RELAXED);
+	if (marker <= 32)
+		kprintf("[resmon] snapshot begin=%u tick=%u cpu=%u\n", marker,
+			(unsigned)timer_current_tick(), (unsigned)smp_current_cpu_index());
 	resource_collect(&snapshot);
+	if (marker <= 32)
+		kprintf("[resmon] snapshot end=%u processes=%u/%u\n", marker,
+			(unsigned)snapshot.process_count, (unsigned)snapshot.process_total);
 	restore_page_directory(old_page_directory);
 	return copy_to_user((void *)(uintptr_t)frame->ecx, &snapshot,
 		sizeof(snapshot)) ? 0 : -SYSCALL_EFAULT;
