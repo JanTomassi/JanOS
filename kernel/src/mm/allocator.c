@@ -4,6 +4,8 @@
 #include <kernel/phy_mem.h>
 #include <kernel/display.h>
 #include <kernel/spinlock.h>
+#include <kernel/trace.h>
+#include <kernel/process/process.h>
 #include <arch/i386/smp.h>
 #include <string.h>
 
@@ -16,13 +18,142 @@ static malloc_tag_t *gpa_allocs = nullptr;
 static spinlock_t allocator_lock = { 0 };
 static uint32_t allocator_lock_depth[16];
 
-MODULE("Allocator");
-
 static uint8_t allocator_cpu_index(void)
 {
 	uint8_t cpu = smp_current_cpu_index();
 	return cpu >= 16 ? 0 : cpu;
 }
+
+#ifdef JANOS_DEBUG_STACK
+#define DEBUG_ALLOCATION_LIMIT 1024u
+#define DEBUG_REDZONE_SIZE 16u
+#define DEBUG_REDZONE_BYTE 0xd3u
+
+struct debug_allocation {
+	bool used;
+	bool freed;
+	uint32_t id;
+	void *address;
+	size_t size;
+	uint32_t owner_pid;
+	uint8_t owner_cpu;
+	uintptr_t allocate_pc;
+	uintptr_t free_pc;
+};
+
+static struct debug_allocation debug_allocations[DEBUG_ALLOCATION_LIMIT];
+
+static struct debug_allocation *debug_allocation_find(void *address)
+{
+	for (size_t i = 0; i < DEBUG_ALLOCATION_LIMIT; ++i)
+		if (debug_allocations[i].used && debug_allocations[i].address == address)
+			return &debug_allocations[i];
+	return nullptr;
+}
+
+static struct debug_allocation *debug_allocation_add(void *address, size_t size,
+	uintptr_t allocate_pc)
+{
+	struct debug_allocation *record = debug_allocation_find(address);
+	if (record != nullptr && !record->freed)
+		return nullptr;
+	if (record == nullptr) {
+		for (size_t i = 0; i < DEBUG_ALLOCATION_LIMIT; ++i) {
+			if (debug_allocations[i].used && !debug_allocations[i].freed)
+				continue;
+			record = &debug_allocations[i];
+			break;
+		}
+	}
+	if (record == nullptr)
+		return nullptr;
+	struct process *process = process_current();
+	*record = (struct debug_allocation){
+		.used = true,
+		.id = trace_allocation_id(),
+		.address = address,
+		.size = size,
+		.owner_pid = process_pid(process),
+		.owner_cpu = allocator_cpu_index(),
+		.allocate_pc = allocate_pc,
+	};
+	return record;
+}
+
+static void debug_redzone_fill(void *address, size_t size)
+{
+	uint8_t *redzone = (uint8_t *)address + size;
+	for (size_t i = 0; i < DEBUG_REDZONE_SIZE; ++i)
+		redzone[i] = DEBUG_REDZONE_BYTE;
+}
+
+static size_t debug_redzone_bad_offset(const struct debug_allocation *record)
+{
+	const uint8_t *redzone = (const uint8_t *)record->address + record->size;
+	for (size_t i = 0; i < DEBUG_REDZONE_SIZE; ++i)
+		if (redzone[i] != DEBUG_REDZONE_BYTE)
+			return i;
+	return SIZE_MAX;
+}
+
+static void debug_allocation_emit_alloc(struct debug_allocation *record)
+{
+	if (record == nullptr)
+		return;
+	trace_emit(TRACE_ALLOC, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		record->id, (uint32_t)(uintptr_t)record->address,
+		(uint32_t)record->size, 1, (uint32_t)record->allocate_pc,
+		record->owner_pid);
+}
+
+#define DEBUG_QUARANTINE_LIMIT 32u
+
+struct debug_quarantine_entry {
+	void *address;
+	uint32_t id;
+	size_t size;
+};
+
+static struct debug_quarantine_entry debug_quarantine[DEBUG_QUARANTINE_LIMIT];
+static size_t debug_quarantine_head;
+static size_t debug_quarantine_count;
+
+static void debug_poison(void *address, size_t size)
+{
+	uint8_t *bytes = address;
+	for (size_t i = 0; i < size; ++i)
+		bytes[i] = 0xa5u;
+}
+
+static bool debug_quarantine_add(void *address, uint32_t id, size_t size,
+	void **evicted_address, size_t *evicted_size)
+{
+	if (evicted_address != nullptr)
+		*evicted_address = nullptr;
+	if (evicted_size != nullptr)
+		*evicted_size = 0;
+	if (debug_quarantine_count == DEBUG_QUARANTINE_LIMIT) {
+		struct debug_quarantine_entry *oldest =
+			&debug_quarantine[debug_quarantine_head];
+		if (evicted_address != nullptr)
+			*evicted_address = oldest->address;
+		if (evicted_size != nullptr)
+			*evicted_size = oldest->size;
+		debug_quarantine_head =
+			(debug_quarantine_head + 1) % DEBUG_QUARANTINE_LIMIT;
+		--debug_quarantine_count;
+	}
+	size_t index = (debug_quarantine_head + debug_quarantine_count) %
+		DEBUG_QUARANTINE_LIMIT;
+	debug_quarantine[index] = (struct debug_quarantine_entry){
+		.address = address, .id = id, .size = size,
+	};
+	++debug_quarantine_count;
+	return true;
+}
+#endif
+
+MODULE("Allocator");
 
 uint32_t allocator_lock_acquire(void)
 {
@@ -203,6 +334,14 @@ static malloc_tag_t **gpa_lookup_alloc(void *ptr, const malloc_tag_t *loc)
 fatptr_t mem_gpa_alloc(size_t req)
 {
 	uint32_t flags = allocator_lock_acquire();
+	size_t allocation_size = req;
+#ifdef JANOS_DEBUG_STACK
+	if (req > SIZE_MAX - DEBUG_REDZONE_SIZE) {
+		allocator_lock_release(flags);
+		return (fatptr_t){ .ptr = nullptr, .len = 0 };
+	}
+	allocation_size += DEBUG_REDZONE_SIZE;
+#endif
 	if (!gpa_initialized) {
 		gpa_initialized = true;
 		gpa_allocs = mem_get_tag();
@@ -210,7 +349,7 @@ fatptr_t mem_gpa_alloc(size_t req)
 		mem_register_tag(gpa_allocs);
 	}
 
-	malloc_tag_t *mem = mem_find_best_fit(req);
+	malloc_tag_t *mem = mem_find_best_fit(allocation_size);
 
 	if (mem == nullptr) {
 		mem = mem_get_tag();
@@ -218,10 +357,10 @@ fatptr_t mem_gpa_alloc(size_t req)
 			allocator_lock_release(flags);
 			return (fatptr_t){ .ptr = nullptr, .len = 0 };
 		}
-		gpa_alloc_new_region(mem, req);
+		gpa_alloc_new_region(mem, allocation_size);
 		mem_register_tag(mem);
 	} else {
-		mem = gpa_split_tag_region(mem, req);
+		mem = gpa_split_tag_region(mem, allocation_size);
 		if (mem == nullptr) {
 			allocator_lock_release(flags);
 			return (fatptr_t){ .ptr = nullptr, .len = 0 };
@@ -237,20 +376,26 @@ fatptr_t mem_gpa_alloc(size_t req)
 
 	fatptr_t result = (fatptr_t){
 		.ptr = mem_get_ptr_tag(mem),
-		.len = mem_get_used_tag(mem),
+		.len = req,
 	};
+#ifdef JANOS_DEBUG_STACK
+	debug_redzone_fill(result.ptr, result.len);
+	struct debug_allocation *record = debug_allocation_add(result.ptr, result.len,
+		(uintptr_t)__builtin_return_address(0));
+	if (record != nullptr)
+		debug_allocation_emit_alloc(record);
+	else
+		trace_emit(TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			(uint32_t)(uintptr_t)result.ptr, (uint32_t)result.len, 1, 1, 0, 0);
+#endif
 	allocator_lock_release(flags);
 	return result;
 }
 
-void mem_gpa_free(fatptr_t freeing)
+static void gpa_release(malloc_tag_t **tag_entry)
 {
-	uint32_t flags = allocator_lock_acquire();
-	malloc_tag_t **tag_entry = gpa_lookup_alloc(freeing.ptr, gpa_allocs);
-	if (tag_entry == nullptr || *tag_entry == nullptr) {
-		allocator_lock_release(flags);
+	if (tag_entry == nullptr || *tag_entry == nullptr)
 		return;
-	}
 	malloc_tag_t *tag = *tag_entry;
 	*tag_entry = nullptr;
 	malloc_tag_t *tag_to_free = mem_coalesce_tag(tag);
@@ -296,6 +441,67 @@ void mem_gpa_free(fatptr_t freeing)
 #ifdef DEBUG
 	mem_debug_lists();
 #endif
+}
+
+void mem_gpa_free(fatptr_t freeing)
+{
+	uint32_t flags = allocator_lock_acquire();
+	malloc_tag_t **tag_entry = gpa_lookup_alloc(freeing.ptr, gpa_allocs);
+	if (tag_entry == nullptr || *tag_entry == nullptr) {
+#ifdef JANOS_DEBUG_STACK
+		struct debug_allocation *record = debug_allocation_find(freeing.ptr);
+		trace_emit(record != nullptr && record->freed ? TRACE_DOUBLE_FREE :
+			TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			(uint32_t)(uintptr_t)freeing.ptr, (uint32_t)freeing.len,
+			record == nullptr ? 0 : record->id,
+			record == nullptr ? 0 : (uint32_t)record->free_pc, 0, 0);
+#endif
+		allocator_lock_release(flags);
+		return;
+	}
+#ifdef JANOS_DEBUG_STACK
+	struct debug_allocation *record = debug_allocation_find(freeing.ptr);
+	if (record != nullptr && record->freed) {
+		trace_emit(TRACE_DOUBLE_FREE, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			record->id, (uint32_t)(uintptr_t)freeing.ptr,
+			(uint32_t)record->free_pc,
+			(uint32_t)(uintptr_t)__builtin_return_address(0), 0, 0);
+		allocator_lock_release(flags);
+		return;
+	}
+	if (record != nullptr) {
+		size_t bad_offset = debug_redzone_bad_offset(record);
+		if (bad_offset != SIZE_MAX)
+			trace_emit(TRACE_REDZONE_FAILURE, TRACE_FLAG_ERROR,
+				(struct trace_context){ 0 }, record->id,
+				(uint32_t)(uintptr_t)freeing.ptr, (uint32_t)bad_offset,
+				(uint32_t)record->size,
+				(uint32_t)(uintptr_t)__builtin_return_address(0), 0);
+		debug_poison(record->address, record->size);
+		record->freed = true;
+		record->free_pc = (uintptr_t)__builtin_return_address(0);
+		trace_emit(TRACE_FREE, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+			record->id, (uint32_t)(uintptr_t)freeing.ptr,
+			(uint32_t)record->size, record->owner_pid,
+			(uint32_t)record->free_pc, 1);
+		void *evicted_address;
+		size_t evicted_size;
+		(void)debug_quarantine_add(record->address, record->id, record->size,
+			&evicted_address, &evicted_size);
+		if (evicted_address != nullptr) {
+			malloc_tag_t **evicted_entry = gpa_lookup_alloc(evicted_address,
+				gpa_allocs);
+			gpa_release(evicted_entry);
+		}
+		trace_emit(TRACE_QUARANTINE, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+			record->id, (uint32_t)record->size,
+			(uint32_t)debug_quarantine_count, evicted_address != nullptr,
+			(uint32_t)(uintptr_t)record->address, 0);
+		allocator_lock_release(flags);
+		return;
+	}
+#endif
+	gpa_release(tag_entry);
 	allocator_lock_release(flags);
 }
 

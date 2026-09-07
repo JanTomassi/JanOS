@@ -2,6 +2,7 @@
 #include <kernel/display.h>
 #include <kernel/mem_allocs.h>
 #include <kernel/phy_mem.h>
+#include <kernel/trace.h>
 #include <kernel/vir_mem.h>
 
 #include <list.h>
@@ -36,6 +37,8 @@ struct slab {
 struct slab_cache {
 	const char *name;
 	size_t obj_size;
+	size_t requested_size;
+	size_t redzone_size;
 	size_t align;
 	size_t objs_per_slab;
 	size_t free_objs;
@@ -61,6 +64,198 @@ static slab_cache_t phy_mem_link_cache = { 0 };
 static struct slab malloc_tag_slab = { 0 };
 static struct slab phy_mem_tag_slab = { 0 };
 static struct slab phy_mem_link_slab = { 0 };
+
+static void slab_release_object(slab_cache_t *cache, struct slab *slab,
+	void *address);
+static void slab_return_obj(struct slab *slab, void *ptr);
+
+#ifdef JANOS_DEBUG_STACK
+#define SLAB_DEBUG_ALLOCATION_LIMIT 2048u
+#define SLAB_DEBUG_REDZONE_SIZE 16u
+#define SLAB_DEBUG_REDZONE_BYTE 0xd3u
+
+struct slab_debug_allocation {
+	bool used;
+	bool freed;
+	uint32_t id;
+	void *address;
+	size_t size;
+	uintptr_t allocate_pc;
+	uintptr_t free_pc;
+};
+
+static struct slab_debug_allocation slab_debug_allocations[SLAB_DEBUG_ALLOCATION_LIMIT];
+
+static struct slab_debug_allocation *slab_debug_find(void *address)
+{
+	for (size_t i = 0; i < SLAB_DEBUG_ALLOCATION_LIMIT; ++i)
+		if (slab_debug_allocations[i].used && slab_debug_allocations[i].address == address)
+			return &slab_debug_allocations[i];
+	return nullptr;
+}
+
+static struct slab_debug_allocation *slab_debug_add(void *address, size_t size,
+	uintptr_t allocate_pc)
+{
+	struct slab_debug_allocation *record = slab_debug_find(address);
+	if (record != nullptr && !record->freed)
+		return nullptr;
+	if (record == nullptr) {
+		for (size_t i = 0; i < SLAB_DEBUG_ALLOCATION_LIMIT; ++i) {
+			if (slab_debug_allocations[i].used && !slab_debug_allocations[i].freed)
+				continue;
+			record = &slab_debug_allocations[i];
+			break;
+		}
+	}
+	if (record == nullptr)
+		return nullptr;
+	*record = (struct slab_debug_allocation){
+		.used = true,
+		.id = trace_allocation_id(),
+		.address = address,
+		.size = size,
+		.allocate_pc = allocate_pc,
+	};
+	return record;
+}
+
+static void slab_debug_emit_alloc(slab_cache_t *cache, void *address, size_t size)
+{
+	for (size_t i = 0; i < cache->redzone_size; ++i)
+		((uint8_t *)address)[size + i] = SLAB_DEBUG_REDZONE_BYTE;
+	struct slab_debug_allocation *record = slab_debug_add(address, size,
+		(uintptr_t)__builtin_return_address(0));
+	if (record == nullptr) {
+		trace_emit(TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			(uint32_t)(uintptr_t)address, (uint32_t)(uintptr_t)cache,
+			(uint32_t)size, 1, 0, 0);
+		return;
+	}
+	trace_emit(TRACE_ALLOC, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		record->id, (uint32_t)(uintptr_t)address, (uint32_t)size,
+		(uint32_t)(uintptr_t)cache, (uint32_t)record->allocate_pc, 1);
+}
+
+static bool slab_debug_emit_free(slab_cache_t *cache, void *address, size_t size)
+{
+	struct slab_debug_allocation *record = slab_debug_find(address);
+	if (record == nullptr) {
+		trace_emit(TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			(uint32_t)(uintptr_t)address, (uint32_t)(uintptr_t)cache,
+			(uint32_t)size, 2, (uint32_t)(uintptr_t)__builtin_return_address(0), 0);
+		return true;
+	}
+	if (record->freed) {
+		trace_emit(TRACE_DOUBLE_FREE, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			record->id, (uint32_t)(uintptr_t)address,
+			(uint32_t)record->free_pc,
+			(uint32_t)(uintptr_t)__builtin_return_address(0), 0, 0);
+		return false;
+	}
+	const uint8_t *redzone = (const uint8_t *)address + size;
+	for (size_t i = 0; i < cache->redzone_size; ++i) {
+		if (redzone[i] != SLAB_DEBUG_REDZONE_BYTE) {
+			trace_emit(TRACE_REDZONE_FAILURE, TRACE_FLAG_ERROR,
+				(struct trace_context){ 0 }, record->id,
+				(uint32_t)(uintptr_t)address, (uint32_t)i,
+				(uint32_t)size, (uint32_t)record->free_pc, 1);
+			break;
+		}
+	}
+	for (size_t i = 0; i < size; ++i)
+		((uint8_t *)address)[i] = 0xa5u;
+	record->freed = true;
+	record->free_pc = (uintptr_t)__builtin_return_address(0);
+	trace_emit(TRACE_FREE, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+		record->id, (uint32_t)(uintptr_t)address, (uint32_t)size,
+		(uint32_t)(uintptr_t)cache, (uint32_t)record->free_pc, 0);
+	return true;
+}
+
+static bool slab_debug_is_freed(void *address)
+{
+	struct slab_debug_allocation *record = slab_debug_find(address);
+	return record != nullptr && record->freed;
+}
+
+static void slab_debug_emit_reject(slab_cache_t *cache, void *address, size_t size,
+	uint32_t reason)
+{
+	struct slab_debug_allocation *record = slab_debug_find(address);
+	trace_emit(TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+		(uint32_t)(uintptr_t)address, (uint32_t)(uintptr_t)cache,
+		(uint32_t)size, reason, record == nullptr ? 0 : record->id, 0);
+}
+
+#define SLAB_DEBUG_QUARANTINE_LIMIT 64u
+
+struct slab_debug_quarantine_entry {
+	bool used;
+	slab_cache_t *cache;
+	struct slab *slab;
+	void *address;
+};
+
+static struct slab_debug_quarantine_entry slab_debug_quarantine[
+	SLAB_DEBUG_QUARANTINE_LIMIT];
+static size_t slab_debug_quarantine_head;
+static size_t slab_debug_quarantine_count;
+
+static bool slab_debug_quarantine_add(slab_cache_t *cache, struct slab *slab,
+	void *address, struct slab_debug_quarantine_entry *evicted)
+{
+	if (evicted != nullptr)
+		*evicted = (struct slab_debug_quarantine_entry){ 0 };
+	if (slab_debug_quarantine_count == SLAB_DEBUG_QUARANTINE_LIMIT) {
+		if (evicted != nullptr)
+			*evicted = slab_debug_quarantine[slab_debug_quarantine_head];
+		slab_debug_quarantine[slab_debug_quarantine_head].used = false;
+		slab_debug_quarantine_head =
+			(slab_debug_quarantine_head + 1) % SLAB_DEBUG_QUARANTINE_LIMIT;
+		--slab_debug_quarantine_count;
+	}
+	size_t index = (slab_debug_quarantine_head + slab_debug_quarantine_count) %
+		SLAB_DEBUG_QUARANTINE_LIMIT;
+	slab_debug_quarantine[index] = (struct slab_debug_quarantine_entry){
+		.used = true, .cache = cache, .slab = slab, .address = address,
+	};
+	++slab_debug_quarantine_count;
+	return true;
+}
+
+static void slab_debug_quarantine_release(
+	const struct slab_debug_quarantine_entry *entry)
+{
+	if (entry != nullptr && entry->used)
+		slab_release_object(entry->cache, entry->slab, entry->address);
+}
+
+static void slab_debug_quarantine_remove_slab(struct slab *slab)
+{
+	if (slab == nullptr)
+		return;
+	for (size_t position = 0; position < slab_debug_quarantine_count;) {
+		size_t index = (slab_debug_quarantine_head + position) %
+			SLAB_DEBUG_QUARANTINE_LIMIT;
+		if (slab_debug_quarantine[index].slab != slab) {
+			++position;
+			continue;
+		}
+		for (size_t next = position; next + 1 < slab_debug_quarantine_count; ++next) {
+			size_t from = (slab_debug_quarantine_head + next + 1) %
+				SLAB_DEBUG_QUARANTINE_LIMIT;
+			size_t to = (slab_debug_quarantine_head + next) %
+				SLAB_DEBUG_QUARANTINE_LIMIT;
+			slab_debug_quarantine[to] = slab_debug_quarantine[from];
+		}
+		size_t last = (slab_debug_quarantine_head +
+			slab_debug_quarantine_count - 1) % SLAB_DEBUG_QUARANTINE_LIMIT;
+		slab_debug_quarantine[last].used = false;
+		--slab_debug_quarantine_count;
+	}
+}
+#endif
 
 void slab_set_cache_reserve(slab_cache_t *cache, size_t reserve_free);
 
@@ -215,10 +410,33 @@ static void slab_release_slab(struct slab *slab)
 	if (slab->tag == nullptr)
 		return;
 
+#ifdef JANOS_DEBUG_STACK
+	slab_debug_quarantine_remove_slab(slab);
+#endif
 	if (slab->list.next != nullptr && slab->list.prev != nullptr)
 		list_rm(&slab->list);
 	slab_free_pages(slab->tag);
 	mem_gpa_free((fatptr_t){ .ptr = slab, .len = sizeof(*slab) });
+}
+
+static void slab_release_object(slab_cache_t *cache, struct slab *slab,
+	void *address)
+{
+	if (cache == nullptr || slab == nullptr || address == nullptr)
+		return;
+	slab_return_obj(slab, address);
+	++cache->free_objs;
+	if (slab->in_use == 0) {
+		list_mv(&slab->list, &cache->empty);
+		if (cache->release_empty && cache->free_objs - slab->capacity >=
+			cache->reserve_free) {
+			cache->free_objs -= slab->capacity;
+			slab_release_slab(slab);
+		}
+		return;
+	}
+	if (list_is_first(&slab->list, &cache->full))
+		list_mv(&slab->list, &cache->partial);
 }
 
 static struct slab *slab_find_for_ptr(slab_cache_t *cache, void *ptr)
@@ -301,6 +519,10 @@ static void *slab_take_cache_obj_no_grow(slab_cache_t *cache)
 	else if (list_is_first(&target->list, &cache->empty))
 		list_mv(&target->list, &cache->partial);
 
+#ifdef JANOS_DEBUG_STACK
+	slab_debug_emit_alloc(cache, obj, cache->requested_size);
+#endif
+
 	return obj;
 }
 
@@ -308,7 +530,7 @@ static slab_cache_t *slab_find_or_create_cache(size_t size)
 {
 	list_for_each(&slab_caches) {
 		slab_cache_t *cache = list_entry(it, slab_cache_t, list);
-		if (cache->obj_size == size)
+		if (cache->requested_size == size)
 			return cache;
 	}
 
@@ -336,7 +558,18 @@ slab_cache_t *slab_create(const char *name, size_t obj_size, size_t align, slab_
 	if (real_align < sizeof(void *))
 		real_align = sizeof(void *);
 
-	size_t aligned_size = align_up(obj_size, real_align);
+	size_t requested_size = align_up(obj_size, real_align);
+	if (requested_size < sizeof(struct slab_object))
+		requested_size = sizeof(struct slab_object);
+	size_t storage_size = requested_size;
+#ifdef JANOS_DEBUG_STACK
+	if (storage_size > SIZE_MAX - SLAB_DEBUG_REDZONE_SIZE) {
+		allocator_lock_release(lock_flags);
+		return nullptr;
+	}
+	storage_size += SLAB_DEBUG_REDZONE_SIZE;
+#endif
+	size_t aligned_size = align_up(storage_size, real_align);
 	if (aligned_size < sizeof(struct slab_object))
 		aligned_size = sizeof(struct slab_object);
 
@@ -354,6 +587,12 @@ slab_cache_t *slab_create(const char *name, size_t obj_size, size_t align, slab_
 
 	cache->name = name;
 	cache->obj_size = aligned_size;
+	cache->requested_size = requested_size;
+#ifdef JANOS_DEBUG_STACK
+	cache->redzone_size = aligned_size - requested_size;
+#else
+	cache->redzone_size = 0;
+#endif
 	cache->align = real_align;
 	cache->objs_per_slab = objs_per_slab;
 	cache->free_objs = 0;
@@ -428,7 +667,11 @@ fatptr_t slab_alloc_obj(slab_cache_t *cache)
 	else if (list_is_first(&target->list, &cache->empty))
 		list_mv(&target->list, &cache->partial);
 
-	fatptr_t result = (fatptr_t){ .ptr = obj, .len = cache->obj_size };
+#ifdef JANOS_DEBUG_STACK
+	slab_debug_emit_alloc(cache, obj, cache->requested_size);
+#endif
+
+	fatptr_t result = (fatptr_t){ .ptr = obj, .len = cache->requested_size };
 	allocator_lock_release(lock_flags);
 	return result;
 }
@@ -439,9 +682,20 @@ bool slab_free_obj(slab_cache_t *cache, fatptr_t obj)
 		return false;
 	uint32_t lock_flags = allocator_lock_acquire();
 
+#ifdef JANOS_DEBUG_STACK
+	if (obj.len != cache->requested_size) {
+		slab_debug_emit_reject(cache, obj.ptr, obj.len, 5);
+		allocator_lock_release(lock_flags);
+		return false;
+	}
+#endif
+
 	struct slab *slab = slab_find_for_ptr(cache, obj.ptr);
 	if (slab == nullptr) {
 		mprint("slab: cross-cache free rejected (%x)\n", obj.ptr);
+#ifdef JANOS_DEBUG_STACK
+		slab_debug_emit_reject(cache, obj.ptr, obj.len, 4);
+#endif
 		allocator_lock_release(lock_flags);
 		return false;
 	}
@@ -449,34 +703,54 @@ bool slab_free_obj(slab_cache_t *cache, fatptr_t obj)
 	const size_t offset = (size_t)((uint8_t *)obj.ptr - (uint8_t *)slab->mem);
 	if (offset % cache->obj_size != 0) {
 		mprint("slab: unaligned free (%x)\n", obj.ptr);
+#ifdef JANOS_DEBUG_STACK
+		trace_emit(TRACE_ALLOC_REJECT, TRACE_FLAG_ERROR, (struct trace_context){ 0 },
+			(uint32_t)(uintptr_t)obj.ptr, (uint32_t)(uintptr_t)cache,
+			(uint32_t)obj.len, 3, (uint32_t)(uintptr_t)__builtin_return_address(0), 0);
+#endif
 		allocator_lock_release(lock_flags);
 		return false;
 	}
 
 	if (slab_in_free_list(slab, obj.ptr)) {
 		mprint("slab: double free detected (%x)\n", obj.ptr);
+#ifdef JANOS_DEBUG_STACK
+		slab_debug_emit_free(cache, obj.ptr, obj.len);
+#endif
 		allocator_lock_release(lock_flags);
 		return false;
 	}
+	#ifdef JANOS_DEBUG_STACK
+	if (slab_debug_is_freed(obj.ptr)) {
+		slab_debug_emit_free(cache, obj.ptr, obj.len);
+		allocator_lock_release(lock_flags);
+		return false;
+	}
+	#endif
 
 	if (cache->dtor != nullptr)
 		cache->dtor(obj.ptr);
 
-	slab_return_obj(slab, obj.ptr);
-	cache->free_objs += 1;
-
-	if (slab->in_use == 0) {
-		list_mv(&slab->list, &cache->empty);
-		if (cache->release_empty && cache->free_objs - slab->capacity >= cache->reserve_free) {
-			cache->free_objs -= slab->capacity;
-			slab_release_slab(slab);
-		}
+#ifdef JANOS_DEBUG_STACK
+	if (!slab_debug_emit_free(cache, obj.ptr, obj.len)) {
+		allocator_lock_release(lock_flags);
+		return false;
+	}
+	if (cache->redzone_size != 0) {
+		struct slab_debug_quarantine_entry evicted;
+		(void)slab_debug_quarantine_add(cache, slab, obj.ptr, &evicted);
+		slab_debug_quarantine_release(&evicted);
+		struct slab_debug_allocation *record = slab_debug_find(obj.ptr);
+		trace_emit(TRACE_QUARANTINE, TRACE_FLAG_NONE, (struct trace_context){ 0 },
+			record == nullptr ? 0 : record->id, (uint32_t)obj.len,
+			(uint32_t)slab_debug_quarantine_count, evicted.used,
+			(uint32_t)(uintptr_t)obj.ptr, (uint32_t)(uintptr_t)cache);
 		allocator_lock_release(lock_flags);
 		return true;
 	}
+#endif
 
-	if (list_is_first(&slab->list, &cache->full))
-		list_mv(&slab->list, &cache->partial);
+	slab_release_object(cache, slab, obj.ptr);
 
 	allocator_lock_release(lock_flags);
 	return true;
@@ -528,6 +802,8 @@ static void slab_init_bootstrap_cache(slab_cache_t *cache, struct slab *slab, co
 
 	cache->name = name;
 	cache->obj_size = aligned_size;
+	cache->requested_size = aligned_size;
+	cache->redzone_size = 0;
 	cache->align = real_align;
 	cache->objs_per_slab = obj_count;
 	cache->free_objs = obj_count;
