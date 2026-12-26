@@ -3,6 +3,7 @@
 #include "kernel.h"
 #include "layout.h"
 #include "memory.h"
+#include "pmm.h"
 
 void print(const char *text)
 {
@@ -25,10 +26,17 @@ void panic(const char *reason)
 	arch_halt();
 }
 
-void kernel_main(uint64_t entry_el)
+void kernel_main(uintptr_t dtb, uint64_t entry_el)
 {
 	print("JanOS / AArch64 / " BOARD_NAME "\n");
 	print(entry_el == 8 ? "entry EL2 -> EL1\n" : "entry EL1\n");
+	if (!board_memory_init(dtb))
+		panic("unable to initialize physical memory from DTB");
+	print("PMM ready; RAM bytes=");
+	print_hex(board_ram_end - board_ram_base);
+	print(" free pages=");
+	print_hex(pmm_free_pages());
+	print("\n");
 	arch_init();
 	interrupt_init();
 	run_demo(true);

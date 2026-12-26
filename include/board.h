@@ -1,5 +1,9 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
+
+extern uint64_t board_ram_base, board_ram_end;
+bool board_memory_init(uintptr_t dtb);
 
 void console_put(char c);
 char console_get(void);

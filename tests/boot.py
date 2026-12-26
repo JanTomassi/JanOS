@@ -5,8 +5,9 @@ import subprocess
 import sys
 import time
 
-qemu, virtualization, *args = sys.argv[1:]
+qemu, virtualization, ram_mib, *args = sys.argv[1:]
 args[args.index("-machine") + 1] += ",virtualization=" + virtualization
+args[args.index("-m") + 1] = ram_mib + "M"
 deadline = time.monotonic() + 12
 
 
@@ -32,9 +33,10 @@ def prompt(vm, *markers):
 probes = (b"PASS EL0 kernel read denied",)
 ipc = (b"PASS timer preempted both tasks", b"PASS pingpong: 128 transfers")
 entry = b"entry EL2 -> EL1" if virtualization == "on" else b"entry EL1"
+memory = f"PMM ready; RAM bytes=0x{int(ram_mib) << 20:016x} free pages=".encode()
 with subprocess.Popen([qemu, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
     try:
-        prompt(vm, entry, *probes, *ipc)
+        prompt(vm, entry, memory, *probes, *ipc)
         for cmd, expected in [(b"pingpong", ipc), (b"probe", probes),
                               (b"help", (b"list commands",)), (b"pingpong", ipc)]:
             vm.stdin.write(cmd + b"\r")

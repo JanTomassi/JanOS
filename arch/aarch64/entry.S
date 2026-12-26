@@ -31,7 +31,6 @@ _start:
     ldr x2, =vectors
     msr vbar_el1, x2
     isb
-    mov x0, x1
     bl kernel_main
 4:
     wfe

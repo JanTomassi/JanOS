@@ -11,9 +11,10 @@ kernel = executable('janos.elf',
   'arch/aarch64/entry.S', 'arch/aarch64/vectors.S',
   'arch/aarch64/mmu.c', 'arch/aarch64/cpu.c', 'boards/virt/board.c',
   'kernel/main.c', 'kernel/tasks.c', 'kernel/memory.c',
-  'user/demo.c',
+  'kernel/boot_memory.c', 'kernel/pmm.c', 'user/demo.c',
   include_directories: include_directories('include', 'boards/virt'),
-  c_args: ['-march=armv8-a', '-mgeneral-regs-only', '-ffreestanding',
+  # Early boot code runs with the MMU off; unaligned data accesses can fault.
+  c_args: ['-march=armv8-a', '-mgeneral-regs-only', '-mstrict-align', '-ffreestanding',
            '-fno-stack-protector', '-fno-pic'],
   link_args: ['-nostdlib', '-Wl,-z,max-page-size=4096',
               '-Wl,-T,' + meson.current_source_dir() / 'boards/virt/link.ld'],
@@ -32,8 +33,17 @@ interactive = [find_program('sh', native: true), files('tools/console.sh'), qemu
 run_target('run', command: interactive)
 run_target('debug', command: interactive + ['-S', '-gdb', 'tcp:127.0.0.1:1234'])
 python = find_program('python3', native: true)
-foreach el : ['off', 'on']
-  test('virt-virtualization-' + el, python, suite: 'qemu',
-    args: [files('tests/boot.py'), qemu.full_path(), el] + vm,
+foreach config : [['off', '256'], ['on', '256'], ['off', '128']]
+  test('virt-' + config[0] + '-' + config[1] + 'M', python, suite: 'qemu',
+    args: [files('tests/boot.py'), qemu.full_path()] + config + vm,
     timeout: 20)
 endforeach
+
+pmm_test = executable('pmm-test', 'tests/pmm.c', 'kernel/pmm.c',
+  native: true, include_directories: include_directories('include'),
+  c_args: ['-UNDEBUG'])
+test('physical-memory', pmm_test, suite: 'host')
+boot_memory_test = executable('boot-memory-test', 'tests/boot_memory.c',
+  'kernel/boot_memory.c', native: true,
+  include_directories: include_directories('include'), c_args: ['-UNDEBUG'])
+test('boot-memory', boot_memory_test, suite: 'host')
