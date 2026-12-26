@@ -1,8 +1,0 @@
-subdir('calc')
-subdir('pingpong')
-subdir('fbserver')
-subdir('fbclient')
-subdir('procserv')
-subdir('input')
-subdir('shell')
-subdir('resmon')

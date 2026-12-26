@@ -1,190 +1,49 @@
-project(
-  'JanOS',
-  'c',
-  version: '0.1.0',
-  meson_version: '>=1.6.0',
-  default_options: [
-    'buildtype=debug',
-    'c_std=c2x',
-    'default_library=static',
-    'warning_level=2',
-    'b_pie=false',
-    'b_staticpic=false',
-  ],
-)
+project('JanOS', 'c', version: '0.2.0-dev', meson_version: '>=1.6.0',
+  default_options: ['c_std=c17', 'buildtype=debug', 'warning_level=2',
+                    'werror=true', 'b_pie=false', 'b_staticpic=false'])
 
-buildtype = get_option('buildtype')
-if buildtype == 'debug'
-  # Meson's debug buildtype supplies -O0; these flags improve GDB stepping.
-  add_project_arguments(
-    '-g3', '-fno-omit-frame-pointer', '-fno-inline',
-    language: 'c',
-  )
-  add_project_link_arguments('-g3', language: 'c')
+if not meson.is_cross_build() or host_machine.cpu_family() != 'aarch64'
+  error('Configure with --cross-file config/aarch64-elf.ini')
 endif
 
-if not meson.is_cross_build()
-  error('Configure JanOS with --cross-file config/i686-elf.ini')
-endif
+linker_script = files('boards/virt/link.ld')
+kernel = executable('janos.elf',
+  'arch/aarch64/entry.S', 'arch/aarch64/vectors.S',
+  'arch/aarch64/mmu.c', 'arch/aarch64/cpu.c', 'boards/virt/board.c',
+  'kernel/main.c', 'kernel/tasks.c', 'kernel/memory.c',
+  'kernel/boot_memory.c', 'kernel/pmm.c', 'user/demo.c',
+  include_directories: include_directories('include', 'boards/virt'),
+  # Early boot code runs with the MMU off; unaligned data accesses can fault.
+  c_args: ['-march=armv8-a', '-mgeneral-regs-only', '-mstrict-align', '-ffreestanding',
+           '-fno-stack-protector', '-fno-pic'],
+  link_args: ['-nostdlib', '-Wl,-z,max-page-size=4096',
+              '-Wl,-T,' + meson.current_source_dir() / 'boards/virt/link.ld'],
+  link_depends: linker_script)
 
-if host_machine.cpu_family() != 'x86'
-  error('JanOS currently supports only 32-bit x86')
-endif
+objcopy = find_program('llvm-objcopy', native: true)
+image = custom_target('image', input: kernel, output: 'janos.bin',
+  command: [objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
+  build_by_default: true)
 
-target_cc = meson.get_compiler('c')
-cross_cc = find_program(meson.get_external_property('compiler'), native: true)
-libgcc_result = run_command(cross_cc, '-print-libgcc-file-name', check: true)
-libgcc = declare_dependency(link_args: [libgcc_result.stdout().strip()])
-nasm = find_program('nasm', native: true)
-sh = find_program('sh', native: true)
-sdk_inc = include_directories('sdk/include')
-nasm_debug_args = buildtype == 'debug' ? ['-g'] : []
+qemu = find_program('qemu-system-aarch64', native: true)
+vm = ['-machine', 'virt,gic-version=2', '-cpu', 'cortex-a76',
+      '-smp', '1', '-m', '256M', '-nographic',
+      '-nic', 'none', '-kernel', image]
+interactive = [find_program('sh', native: true), files('tools/console.sh'), qemu] + vm
+run_target('run', command: interactive)
+run_target('debug', command: interactive + ['-S', '-gdb', 'tcp:127.0.0.1:1234'])
+python = find_program('python3', native: true)
+foreach config : [['off', '256'], ['on', '256'], ['off', '128']]
+  test('virt-' + config[0] + '-' + config[1] + 'M', python, suite: 'qemu',
+    args: [files('tests/boot.py'), qemu.full_path()] + config + vm,
+    timeout: 20)
+endforeach
 
-nasm_objects = generator(
-  nasm,
-  output: '@BASENAME@.o',
-  arguments: ['-f', 'elf32'] + nasm_debug_args +
-    ['@INPUT@', '-o', '@OUTPUT@'],
-)
-
-subdir('libc')
-subdir('kernel')
-subdir('apps')
-
-mkdisk = find_program('tools/mkdisk.sh', native: true)
-calc_disk = custom_target(
-  'calc-disk',
-  input: [calc_app, pingpong_app, fbserver_app, procserv_app, input_app, shell_app,
-    resmon_app, files('data/janos.psf2')],
-  output: 'calc-disk.img',
-  command: [sh, mkdisk, '@OUTPUT@', '@INPUT0@', '@INPUT1@', '@INPUT2@',
-    '@INPUT3@', '@INPUT4@', '@INPUT5@', '@INPUT6@', '@INPUT7@'],
-  build_by_default: false,
-)
-
-mkdisk_framebuffer = find_program('tools/mkdisk-framebuffer.sh', native: true)
-framebuffer_disk = custom_target(
-  'framebuffer-disk',
-  input: [fbserver_app, fbclient_app, files('data/janos.psf2')],
-  output: 'framebuffer-disk.img',
-  command: [sh, mkdisk_framebuffer, '@OUTPUT@', '@INPUT0@', '@INPUT1@',
-    '@INPUT2@'],
-  build_by_default: false,
-)
-
-mktags = find_program('tools/mktags.sh', native: true)
-run_target('tags', command: [sh, mktags])
-
-if get_option('host_tests')
-  subdir('tests/host')
-endif
-
-install_subdir('sdk/include', install_dir: get_option('includedir'), strip_directory: true)
-install_data(
-  'tools/janos-cc',
-  install_dir: get_option('bindir'),
-  install_mode: 'rwxr-xr-x',
-)
-
-iso_option = get_option('iso')
-grub_mkrescue = find_program('grub-mkrescue', native: true, required: iso_option)
-
-if grub_mkrescue.found()
-  iso_script = files('tools/mkiso-disk.sh')
-  grub_config = files('data/grub.cfg')
-  janos_iso = custom_target(
-    'iso',
-      input: [janos_kernel, grub_config],
-      output: 'JanOS.iso',
-      command: [sh, iso_script, grub_mkrescue, '@OUTPUT@', '@INPUT0@', '@INPUT1@'],
-      build_by_default: false,
-  )
-  if get_option('kernel_tests')
-    pingpong_grub_config = files('data/grub-pingpong.cfg')
-    janos_pingpong_iso = custom_target(
-      'pingpong-iso',
-      input: [janos_test_kernel, pingpong_grub_config],
-      output: 'JanOS-pingpong.iso',
-      command: [sh, iso_script, grub_mkrescue, '@OUTPUT@', '@INPUT0@', '@INPUT1@'],
-      build_by_default: false,
-    )
-    framebuffer_grub_config = files('data/grub-framebuffer.cfg')
-    janos_framebuffer_iso = custom_target(
-      'framebuffer-iso',
-      input: [janos_test_kernel, framebuffer_grub_config],
-      output: 'JanOS-framebuffer.iso',
-      command: [sh, iso_script, grub_mkrescue, '@OUTPUT@', '@INPUT0@', '@INPUT1@'],
-      build_by_default: false,
-    )
-    kernel_test_grub_config = files('data/grub-test.cfg')
-    janos_kernel_test_iso = custom_target(
-      'kernel-test-iso',
-      input: [janos_test_kernel, kernel_test_grub_config],
-      output: 'JanOS-kernel-test.iso',
-      command: [sh, iso_script, grub_mkrescue, '@OUTPUT@', '@INPUT0@', '@INPUT1@'],
-      build_by_default: false,
-    )
-  endif
-
-  qemu_option = get_option('qemu')
-  qemu = find_program('qemu-system-i386', native: true, required: qemu_option)
-  if qemu.found()
-    qemu_script = files('tools/run-qemu.sh')
-    run_disk = get_option('qemu_disk')
-    if run_disk == ''
-      run_disk = calc_disk.full_path()
-    endif
-    sata_disk1 = get_option('qemu_sata_disk1')
-    if sata_disk1 == ''
-      sata_disk1 = calc_disk.full_path()
-    endif
-    sata_disk2 = get_option('qemu_sata_disk2')
-    run_target('run', command: [sh, qemu_script, qemu, janos_iso, 'run', run_disk],
-      depends: [calc_disk])
-    run_target('debug', command: [sh, qemu_script, qemu, janos_iso, 'debug', run_disk],
-      depends: [calc_disk])
-    run_target(
-      'run-sata',
-      command: [sh, qemu_script, qemu, janos_iso, 'sata',
-        sata_disk1, sata_disk2],
-      depends: [calc_disk],
-    )
-    run_target(
-      'debug-sata',
-      command: [sh, qemu_script, qemu, janos_iso, 'debug-sata',
-        sata_disk1, sata_disk2],
-      depends: [calc_disk],
-    )
-    run_target(
-      'run-disk',
-      command: [sh, qemu_script, qemu, janos_iso, 'sata', calc_disk.full_path(), ''],
-      depends: [calc_disk],
-    )
-    run_target(
-      'debug-disk',
-      command: [sh, qemu_script, qemu, janos_iso, 'debug-sata', calc_disk.full_path(), ''],
-      depends: [calc_disk],
-    )
-    gdb = find_program('i686-elf-gdb', 'gdb', native: true, required: false)
-    if gdb.found() and buildtype == 'debug'
-      gdb_script = files('tools/debug-qemu.sh')
-      run_target(
-        'gdb',
-        command: [sh, gdb_script, qemu, gdb, janos_kernel, qemu_script,
-          janos_iso, 'debug-sata', sata_disk1, sata_disk2],
-        depends: [janos_kernel, janos_iso, calc_disk],
-      )
-    endif
-    subdir('tests/integration')
-  endif
-endif
-
-grub_file = find_program('grub-file', native: true, required: false)
-if grub_file.found()
-  test(
-    'kernel-multiboot2-contract',
-    grub_file,
-    args: ['--is-x86-multiboot2', janos_kernel],
-    suite: 'contract',
-  )
-endif
+pmm_test = executable('pmm-test', 'tests/pmm.c', 'kernel/pmm.c',
+  native: true, include_directories: include_directories('include'),
+  c_args: ['-UNDEBUG'])
+test('physical-memory', pmm_test, suite: 'host')
+boot_memory_test = executable('boot-memory-test', 'tests/boot_memory.c',
+  'kernel/boot_memory.c', native: true,
+  include_directories: include_directories('include'), c_args: ['-UNDEBUG'])
+test('boot-memory', boot_memory_test, suite: 'host')
