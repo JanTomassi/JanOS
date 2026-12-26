@@ -1,93 +1,50 @@
 * JanOS
 
-JanOS is a freestanding 32-bit x86 operating system. GRUB loads only the kernel
-through Multiboot2. The kernel discovers the FAT16 application disk and loads
-the userspace services and applications from it.
+JanOS is a freestanding AArch64 OS targeting the Raspberry Pi 5. The current
+kernel runs on QEMU's =virt= board with one Cortex-A76 CPU. The board layout,
+interrupt controller configuration and boot address are specific to QEMU.
+Do not install =janos.bin= on a Pi.
 
-The kernel currently includes higher-half paging, physical and virtual memory
-management, slab allocation, SMP discovery and startup, interrupts, PS/2 input,
-serial/VGA output, PCI, AHCI/ATA storage, FAT16, processes, static ELF loading,
-and a small syscall ABI. The bundled calculator runs in ring 3.
+** Build and run
 
-Kernel diagnostics continue to use serial independently of the userspace
-framebuffer service. The normal application disk contains `calc`, `fbserver`,
-`pingpong`, and the PSF2 font, so disk boot displays userspace output while
-serial remains available for debugging and automated tests. The framebuffer
-integration image uses a separate test disk containing `fbserver`, `fbclient`,
-and the font.
-
-** Build
-
-Build the cross-toolchain once:
+Dependencies: Meson 1.6+, Ninja, Clang with AArch64 support, LLD, LLVM tools
+(including llvm-objcopy), qemu-system-aarch64 with the cortex-a76 CPU model,
+and Python 3 for the serial tests. No target libc or sysroot is required.
 
 #+begin_src sh
-cd tools
-./get_tools.sh
+meson setup build --cross-file config/aarch64-elf.ini
+meson compile -C build
+meson test -C build --print-errorlogs
+meson compile -C build run
 #+end_src
 
-Configure and build JanOS with Meson and Ninja:
+Meson may warn about the cross file's =system = 'none'= value. It denotes
+the freestanding target. Clang uses =--target=aarch64-none-elf=.
+
+The kernel tests EL0 permissions, then runs two preemptible EL0 tasks
+exchanging 128 words.
+At the serial kernel monitor, use =probe= or =pingpong=
+to run them again. Type =help= to list commands. Press Ctrl-a then x to exit
+QEMU. There are no disk images, host block devices or network interfaces
+attached by the run target.
+
+** Debugging
 
 #+begin_src sh
-meson setup build-debug --cross-file config/i686-elf.ini \
-  --buildtype=debug --prefix=/usr --libdir=lib32
-meson compile -C build-debug
-meson test -C build-debug --print-errorlogs
-meson compile -C build-debug calc-disk iso
+meson compile -C build debug
+#+end_src
 
-meson setup build-release --cross-file config/i686-elf.ini \
-  --buildtype=release --prefix=/usr --libdir=lib32
-meson compile -C build-release
+This pauses QEMU with its GDB server on 127.0.0.1:1234. In a separate terminal,
+use an AArch64-capable GDB:
+
+#+begin_src sh
+gdb-multiarch build/janos.elf -ex 'target remote 127.0.0.1:1234' \
+  -ex 'break kernel_main' -ex continue
+#+end_src
+
+** Release tests
+
+#+begin_src sh
+meson setup build-release --cross-file config/aarch64-elf.ini --buildtype release
 meson test -C build-release --print-errorlogs
-meson compile -C build-release calc-disk iso
-#+end_src
-
-Meson's `buildtype` is the build-mode option. `debug` uses `-O0`, full `-g3`
-symbols, frame pointers, and disabled inlining for GDB. `release` uses the
-standard `-O3` optimization level. Existing build directories can be switched
-with `meson configure build -Dbuildtype=debug` or `-Dbuildtype=release`, but
-separate directories keep debug symbols and artifacts apart.
-
-Run or debug the generated image:
-
-#+begin_src sh
-meson compile -C build-debug run
-meson compile -C build-debug gdb
-#+end_src
-
-The debug target starts QEMU paused with a GDB server on port 1234. Optional
-disk paths are configured with ~qemu_disk~, ~qemu_sata_disk1~, and
-~qemu_sata_disk2~.
-
-Install the kernel and user SDK into a staging sysroot:
-
-#+begin_src sh
-DESTDIR="$PWD/dist/sysroot" meson install -C build-release
-#+end_src
-
-See ~docs/structure.md~ for subsystem ownership, ~docs/applications.md~ for
-building client applications with the JanOS C library, ~docs/boot-loading.md~
-for the disk and retained Multiboot loading paths, and ~docs/testing.md~ for
-the staged host and QEMU test strategy.
-
-** Kernel Navigation
-
-Build an Emacs TAGS file containing only kernel C, header, and assembly files:
-
-#+begin_src sh
-./tools/mktags.sh
-meson compile -C build tags
-#+end_src
-
-Use the search helper for declaration-oriented lookups. Searches are restricted
-to ~kernel/include~ and ~kernel/src~, so the vendored toolchain and userspace
-code do not add noise:
-
-#+begin_src sh
-./tools/ksearch.sh function scheduler_init
-./tools/ksearch.sh variable slots
-./tools/ksearch.sh struct process
-./tools/ksearch.sh typedef syscall_handler_t
-./tools/ksearch.sh enum phy_mem_alloc_mode
-./tools/ksearch.sh macro SCHEDULER_QUANTUM
-./tools/ksearch.sh symbol process_current
 #+end_src
