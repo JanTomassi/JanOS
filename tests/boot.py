@@ -30,13 +30,14 @@ def prompt(vm, *markers):
             raise RuntimeError(f"missing {marker!r}")
 
 
-probes = (b"PASS EL0 kernel read denied",)
+probes = (b"PASS EL0 kernel read denied", b"PASS EL0 stack guard unmapped")
+vmm = b"PASS VMM mappings and reclamation"
 ipc = (b"PASS timer preempted both tasks", b"PASS pingpong: 128 transfers")
 entry = b"entry EL2 -> EL1" if virtualization == "on" else b"entry EL1"
 memory = f"PMM ready; RAM bytes=0x{int(ram_mib) << 20:016x} free pages=".encode()
 with subprocess.Popen([qemu, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
     try:
-        prompt(vm, entry, memory, *probes, *ipc)
+        prompt(vm, entry, memory, vmm, *probes, *ipc)
         for cmd, expected in [(b"pingpong", ipc), (b"probe", probes),
                               (b"help", (b"list commands",)), (b"pingpong", ipc)]:
             vm.stdin.write(cmd + b"\r")

@@ -4,6 +4,7 @@
 #include "layout.h"
 #include "memory.h"
 #include "pmm.h"
+#include "vmm.h"
 
 void print(const char *text)
 {
@@ -38,9 +39,12 @@ void kernel_main(uintptr_t dtb, uint64_t entry_el)
 	print_hex(pmm_free_pages());
 	print("\n");
 	arch_init();
+	if (!vmm_self_test())
+		panic("virtual memory self-test failed");
+	print("PASS VMM mappings and reclamation\n");
 	interrupt_init();
-	run_demo(true);
-	run_demo(false);
+	run_probes(VMM_USER_STACK_GUARD);
+	run_demo();
 	print("Kernel monitor: help, pingpong, probe\n");
 	for (;;) {
 		print("jan> ");
@@ -61,9 +65,9 @@ void kernel_main(uintptr_t dtb, uint64_t entry_el)
 		line[n] = 0;
 		print("\n");
 		if (!strcmp(line, "pingpong"))
-			run_demo(false);
+			run_demo();
 		else if (!strcmp(line, "probe"))
-			run_demo(true);
+			run_probes(VMM_USER_STACK_GUARD);
 		else if (!strcmp(line, "help"))
 			print("help: list commands\npingpong: run IPC test\nprobe: test EL0 isolation\n");
 		else if (n)

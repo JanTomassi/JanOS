@@ -49,8 +49,18 @@ struct frame *dispatch(struct frame *frame, bool irq)
 	switch (esr >> 26) {
 	case 0x15: /* SVC64 */
 		return on_syscall(frame, frame->x[8], frame->x[0]);
-	case 0x24: /* Data abort from EL0: level 3 read permission fault */
-		return on_fault(addr, (esr & 0x7f) == 0x0f);
+	case 0x24: { /* Data abort from EL0 */
+		enum user_fault reason = FAULT_OTHER;
+		/* The probes are reads with a valid fault address and no table walk. */
+		if (!(esr & ((1u << 10) | (1u << 7) | (1u << 6)))) {
+			unsigned status = esr & 0x3c; /* Ignore the translation level. */
+			if (status == 0x0c)
+				reason = FAULT_PERMISSION;
+			else if (status == 0x04)
+				reason = FAULT_TRANSLATION;
+		}
+		return on_fault(addr, reason);
+	}
 	default:
 		fatal_exception(esr, frame->pc, addr);
 		__builtin_unreachable();

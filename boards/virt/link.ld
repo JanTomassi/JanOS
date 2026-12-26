@@ -23,7 +23,6 @@ SECTIONS {
         . += 32768;
         __stack_top = .;
     }
-    ASSERT(__stack_top <= 0x401ff000, "kernel overlaps user stack")
     ASSERT(SIZEOF(.user) > 0, "missing user code")
     /DISCARD/ : { *(.comment .note* .eh_frame*) }
 }

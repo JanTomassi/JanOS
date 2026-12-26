@@ -13,7 +13,8 @@ struct task {
 _Static_assert(TASK_COUNT == 2, "demo has one fixed pair of peers");
 static struct task tasks[TASK_COUNT];
 static unsigned current, transfers;
-static bool probing;
+static enum user_fault expected_fault;
+static uintptr_t probe_address;
 static bool fault_seen;
 
 static struct frame *schedule(void)
@@ -37,9 +38,9 @@ struct frame *on_tick(struct frame *frame)
 	return schedule();
 }
 
-struct frame *on_fault(uint64_t address, bool permission)
+struct frame *on_fault(uint64_t address, enum user_fault reason)
 {
-	if (!probing || !permission || address != (uintptr_t)tasks)
+	if (expected_fault == FAULT_OTHER || reason != expected_fault || address != probe_address)
 		panic("unexpected EL0 data abort");
 	fault_seen = true;
 	tasks[current].state = DONE;
@@ -86,30 +87,41 @@ struct frame *on_syscall(struct frame *frame, uint64_t number, uint64_t arg)
 	return schedule();
 }
 
-void run_demo(bool check_fault)
+static void run_pair(enum user_fault fault, uintptr_t address)
 {
 	current = transfers = 0;
-	probing = check_fault;
+	expected_fault = fault;
+	probe_address = address;
 	fault_seen = false;
+	bool probing = fault != FAULT_OTHER;
 	for (unsigned i = 0; i < TASK_COUNT; ++i) {
 		struct task *t = &tasks[i];
 		t->state = probing && i ? DONE : READY;
 		t->ticks = 0;
 		arch_reset_stack(i);
 		arch_prepare(&t->frame, probing ? probe : pingpong,
-			     probing ? (uintptr_t)tasks : i);
+			     probing ? address : i);
 	}
 	arch_select(0);
 	arch_timer_start();
 	arch_run(&tasks[0].frame);
 	arch_timer_stop();
-	if (probing) {
-		if (!fault_seen)
-			panic("missing fault");
-		print("PASS EL0 kernel read denied\n");
-	} else {
-		if (!tasks[0].ticks || !tasks[1].ticks || transfers != 2 * ROUNDS)
-			panic("incomplete pingpong");
-		print("PASS timer preempted both tasks\nPASS pingpong: 128 transfers\n");
-	}
+	if (probing && !fault_seen)
+		panic("missing fault");
+}
+
+void run_probes(uintptr_t guard)
+{
+	run_pair(FAULT_PERMISSION, (uintptr_t)tasks);
+	print("PASS EL0 kernel read denied\n");
+	run_pair(FAULT_TRANSLATION, guard);
+	print("PASS EL0 stack guard unmapped\n");
+}
+
+void run_demo(void)
+{
+	run_pair(FAULT_OTHER, 0);
+	if (!tasks[0].ticks || !tasks[1].ticks || transfers != 2 * ROUNDS)
+		panic("incomplete pingpong");
+	print("PASS timer preempted both tasks\nPASS pingpong: 128 transfers\n");
 }

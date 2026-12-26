@@ -21,8 +21,8 @@ meson compile -C build run
 Meson may warn about the cross file's =system = 'none'= value. It denotes
 the freestanding target. Clang uses =--target=aarch64-none-elf=.
 
-The kernel tests EL0 permissions, then runs two preemptible EL0 tasks
-exchanging 128 words.
+The kernel checks page mapping and reclamation, then tests EL0 permissions and
+stack guards before two preemptible EL0 tasks exchange 128 words.
 At the serial kernel monitor, use =probe= or =pingpong=
 to run them again. Type =help= to list commands. Press Ctrl-a then x to exit
 QEMU. There are no disk images, host block devices or network interfaces
@@ -48,3 +48,6 @@ gdb-multiarch build/janos.elf -ex 'target remote 127.0.0.1:1234' \
 meson setup build-release --cross-file config/aarch64-elf.ini --buildtype release
 meson test -C build-release --print-errorlogs
 #+end_src
+
+See [[file:docs/design.md][the design and milestones]] for scope and the path back to the i386
+system's functionality.
